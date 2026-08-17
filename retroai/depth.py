@@ -1,0 +1,132 @@
+"""
+The depth student: what actually has to run on the handheld.
+
+The HD-2D pass needs to know which way surfaces face and what occludes what.
+Everything else in that pass - bloom, tilt-shift, grading, vignette, the
+lighting arithmetic itself - is a fragment shader with no weights. The depth
+map is the one piece that needs a network, which makes it the only thing worth
+paying inference time for.
+
+WHY IT IS SO MUCH CHEAPER THAN THE UPSCALER
+
+Depth is low-frequency. Measured against depth estimated at 960x640, computing
+it at the native 240x160 changes the final shading by 2.17/255 - invisible -
+for a sixteenth of the arithmetic. And it goes further: the body here runs at
+HALF the native resolution and is shuffled back up at the end, because a depth
+field has nothing at 240x160 that it does not also have at 120x80.
+
+Compare the repainting route, where every convolution had to run at full
+native resolution because the whole point was per-pixel detail. That is the
+difference between ~14 GMAC and well under one.
+
+The upsampler is PixelShuffle, which the exporter already emits, so no new
+layer types are needed - and unlike a bilinear resize it has weights feeding
+it, so the network can learn how to put the detail back.
+"""
+
+from __future__ import annotations
+
+import torch.nn as nn
+
+from .model import ResidualBlock
+from .ncnn_export import ACT_LEAKY_RELU, NcnnGraph
+
+
+class RetroDepth(nn.Module):
+    """
+    RGB in at native resolution, one channel of depth out at the same size.
+
+    Args:
+        channels: width, a multiple of 8 - ncnn's fp16 packing degrades to a
+            scalar path otherwise, and that costs more than the channels save.
+        blocks: residual blocks (two convolutions each) at half resolution.
+        down: how far the body runs below native. 2 is a free win; 4 starts to
+            lose the silhouettes that the occlusion term reads.
+    """
+
+    def __init__(self, channels: int = 32, blocks: int = 4, down: int = 2,
+                 leaky_slope: float = 0.1):
+        super().__init__()
+        if channels % 8 != 0:
+            raise ValueError(f"channels must be a multiple of 8, got {channels}")
+
+        self.channels = channels
+        self.blocks = blocks
+        self.down = down
+        self.leaky_slope = leaky_slope
+
+        # Strided head: downsampling and feature extraction in one layer, so
+        # nothing is ever computed at full resolution.
+        self.head = nn.Conv2d(3, channels, 3, stride=down, padding=1)
+        self.body = nn.ModuleList(
+            [ResidualBlock(channels, leaky_slope) for _ in range(blocks)]
+        )
+        self.body_join = nn.Conv2d(channels, channels, 3, padding=1)
+        self.tail = nn.Conv2d(channels, down * down, 3, padding=1)
+        self.shuffle = nn.PixelShuffle(down)
+
+    def forward(self, x):
+        head = self.head(x)
+        h = head
+        for block in self.body:
+            h = block(h)
+        h = self.body_join(h) + head
+        return self.shuffle(self.tail(h))
+
+    def macs_per_input_pixel(self) -> int:
+        """
+        Per pixel of INPUT. The body runs at 1/down^2 of that count, which is
+        where nearly all of the saving comes from.
+        """
+        c, d = self.channels, self.down
+        at_half = 3 * c * 9                       # head (produces the small map)
+        at_half += self.blocks * 2 * c * c * 9    # body
+        at_half += c * c * 9                      # join
+        at_half += c * (d * d) * 9                # tail
+        return at_half // (d * d)
+
+    def cost_report(self, width: int = 240, height: int = 160,
+                    throughput: float = 236e9) -> str:
+        per_px = self.macs_per_input_pixel()
+        total = per_px * width * height
+        ms = total / throughput * 1000.0
+        return (
+            f"{self.channels}ch x {self.blocks} blocks, body at 1/{self.down}\n"
+            f"  {per_px:,} MAC/input px\n"
+            f"  {total / 1e9:.2f} GMAC for {width}x{height}\n"
+            f"  ~{ms:.1f} ms  (~{1000.0 / ms:.0f} fps) at {throughput / 1e9:.0f} GMAC/s"
+        )
+
+    def export_ncnn(self, param_path: str, bin_path: str) -> NcnnGraph:
+        g = NcnnGraph()
+        x = g.input("input")
+
+        head = g.conv(x, self.head, "head")
+        head_body, head_skip = g.split(head, "head_split")
+
+        h = head_body
+        for i, block in enumerate(self.body):
+            skip, inner = g.split(h, f"blk{i}_split")
+            inner = g.conv(inner, block.conv1, f"blk{i}_conv1",
+                           activation=ACT_LEAKY_RELU, leaky_slope=self.leaky_slope)
+            inner = g.conv(inner, block.conv2, f"blk{i}_conv2")
+            h = g.eltwise_sum([inner, skip], f"blk{i}_add")
+
+        h = g.conv(h, self.body_join, "body_join")
+        h = g.eltwise_sum([h, head_skip], "body_add")
+        h = g.conv(h, self.tail, "tail")
+        g.pixel_shuffle(h, "shuffle", self.down, output_name="output")
+
+        g.save(param_path, bin_path)
+        return g
+
+
+def build(variant: str) -> RetroDepth:
+    presets = {
+        "tiny": dict(channels=32, blocks=3),
+        "base": dict(channels=32, blocks=5),
+        "wide": dict(channels=48, blocks=5),
+    }
+    if variant not in presets:
+        raise ValueError(f"unknown variant '{variant}', pick from {list(presets)}")
+    return RetroDepth(**presets[variant])

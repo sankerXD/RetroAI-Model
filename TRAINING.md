@@ -1,0 +1,85 @@
+# 在台式机上训练
+
+## 1. 拷贝什么
+
+只需要这些（约 26 MB）：
+
+```
+retroai/          代码
+scripts/          脚本
+requirements.txt
+data/raw/GBA/     833 张原生帧
+data/depth/GBA/   833 张深度目标（已生成好）
+```
+
+**不需要拷**：
+
+| 目录 | 为什么不需要 |
+|---|---|
+| `data/pairs/` | 112 MB，是被否掉的重绘方案的产物 |
+| `models/teacher/` | 只有生成深度目标时才用，那步已经做完了 |
+| `data/raw/GBA_rejected/` | 清洗时剔除的废图 |
+| `.venv/` | 平台相关，必须在台式机上重建 |
+
+## 2. 装环境
+
+台式机上**只需要 torch + numpy + pillow**（`transformers` 只在生成深度目标时用，用不上了）。
+
+**Windows / Linux 有 NVIDIA 显卡：**
+
+```
+python -m venv .venv
+.venv\Scripts\pip install torch --index-url https://download.pytorch.org/whl/cu124
+.venv\Scripts\pip install numpy pillow
+```
+
+Linux 把 `.venv\Scripts\` 换成 `.venv/bin/`。
+
+**关键一步——确认 CUDA 真的可用：**
+
+```
+.venv\Scripts\python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))"
+```
+
+必须打印 `True` 和你的显卡型号。直接 `pip install torch` 在 Windows 上装的是**只有 CPU 的版本**，训练会慢 30 倍，而且不报错——所以训练脚本现在会在这种情况下**拒绝启动**，不会让你白跑一夜。
+
+## 3. 训练
+
+**先过滤掉底部大对话框的帧**（可逆，走 `--restore` 撤销）：
+
+```
+.venv\Scripts\python scripts/filter_ui_frames.py --console GBA           # 先看报告
+.venv\Scripts\python scripts/filter_ui_frames.py --console GBA --apply
+```
+
+对话框不是几何。教师会把它标成"极近"，于是每一张底部有框的帧都在教网络"屏幕下方就是近"。实测 833 张里 130 张（16%）命中。
+
+```
+.venv\Scripts\python scripts/train_depth.py --console GBA --vflip
+```
+
+**`--vflip` 是真正解决底部暗带的那一半。** 过滤只去掉约 29% 的竖直斜坡，剩下的 +0.458 是教师自己的照片先验（画面下方是地面，地面就近），它在干净的场景帧上照样存在，而且**每一帧都一致**——于是网络学的是"第几行"而不是画面内容。证据：训练好的网络喂一张**纯灰图**（没有任何几何）仍然输出上远下近的斜坡，纯黑图上下差 +0.30。
+
+竖直翻转让"位置"不再能预测深度，网络必须改从内容（透视、遮挡、大小）去推断。代价是"越靠下越近"这条真实先验变得更难学，所以它是个开关：**两种都训一遍，看三联图**。
+
+- 中断了用 `--resume` 接着跑，checkpoint 每轮都存
+- 换更大的模型：`--variant wide`
+- 4070 Ti 上预计每轮几秒，200 轮不到半小时
+
+**看图，别看 loss。** 每 10 轮在 `data/train_depth/` 出一张三联图：
+
+```
+原始帧 | 模型预测的深度 | 教师的深度
+```
+
+中间那格越接近右边越好。收敛前 loss 数字没什么参考价值，而深度对不对，眼睛一看就知道。
+
+## 4. 导出
+
+训完把 `models/retrodepth_base.pt` 拷回来，或者直接在台式机上导出：
+
+```
+.venv\Scripts\python scripts/export_depth.py --variant base --checkpoint models/retrodepth_base.pt
+```
+
+产出 `models/retrodepth_base.param` 和 `.bin`，这两个文件拷回 Mac，放进 App 的 `assets/models/` 就能上机。

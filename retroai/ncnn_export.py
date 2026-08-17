@@ -115,9 +115,14 @@ class NcnnGraph:
         if conv.bias is None:
             raise ValueError(f"{name}: bias is required by the .bin layout")
 
+        stride = conv.stride[0]
+        if conv.stride[0] != conv.stride[1]:
+            raise ValueError(f"{name}: only square strides are supported")
+
         top = self._new_blob(name)
+        # 0=out 1=kernel 2=dilation 3=stride 4=pad 5=has_bias 6=weight_count
         params = (
-            f"0={out_ch} 1={k} 2=1 3=1 4={pad} 5=1 6={conv.weight.numel()}"
+            f"0={out_ch} 1={k} 2=1 3={stride} 4={pad} 5=1 6={conv.weight.numel()}"
         )
         if activation == ACT_RELU:
             params += " 9=1"
@@ -168,7 +173,12 @@ class NcnnGraph:
 
     def save(self, param_path: str, bin_path: str) -> None:
         self._validate()
-        with open(param_path, "w") as f:
+        # newline="\n" explicitly: on Windows, text mode writes CRLF, and
+        # ncnn's .param parser handles the array parameters with its own
+        # scanning rather than a whitespace-tolerant scanf. The file also
+        # stops being byte-comparable across machines, which is how a model
+        # trained elsewhere would look like a different model.
+        with open(param_path, "w", newline="\n") as f:
             f.write("7767517\n")
             f.write(f"{len(self.layers)} {len(self.blobs)}\n")
             f.write("\n".join(layer.render() for layer in self.layers))
