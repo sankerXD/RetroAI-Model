@@ -4,8 +4,12 @@ Runs the teacher over the captured frames to build the training targets.
 
     python scripts/prepare_pairs.py --console GBA
 
-Reads   data/raw/<CONSOLE>/*.png     native-resolution frames off the device
-Writes  data/pairs/<CONSOLE>/<name>.png   the teacher's 4x rendering of each
+Reads   data/raw/<CONSOLE>/*.png       native-resolution frames off the device
+Writes  data/pairs/<CONSOLE>/<name>.png   the 4x target for each
+
+The target is NOT the teacher's raw output - see retroai/target.py. It is the
+teacher where repainting helps and the artist's own pixels wherever they drew a
+hard edge, which is what keeps sprites and text intact.
 
 The low-resolution half of every pair is the raw file itself, so nothing is
 duplicated; training pairs them up by name.
@@ -27,23 +31,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import torch
 from PIL import Image
 
+from retroai.target import make_target
 from retroai.teacher import load_teacher, pick_device
 
 DEFAULT_TEACHER = "models/teacher/RealESRGAN_x4plus_anime_6B.pth"
-
-
-def to_tensor(image: Image.Image) -> torch.Tensor:
-    import numpy as np
-
-    arr = np.asarray(image.convert("RGB"), dtype="float32") / 255.0
-    return torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0)
-
-
-def to_image(tensor: torch.Tensor) -> Image.Image:
-    import numpy as np
-
-    arr = tensor.squeeze(0).clamp(0, 1).permute(1, 2, 0).cpu().numpy()
-    return Image.fromarray((arr * 255.0 + 0.5).astype("uint8"))
 
 
 def main() -> int:
@@ -65,9 +56,15 @@ def main() -> int:
         return 1
 
     if not os.path.isfile(args.teacher):
+        # A runnable command, not a description of one - the first time this
+        # message appeared its filename got pasted straight into a shell.
         print(f"teacher weights missing: {args.teacher}")
-        print("download RealESRGAN_x4plus_anime_6B.pth into models/teacher/ from")
-        print("  https://github.com/xinntao/Real-ESRGAN/releases/tag/v0.2.2.4")
+        print("\nrun this, then try again:\n")
+        print(f'  mkdir -p "{os.path.dirname(args.teacher)}" && \\')
+        print(f'    curl -L -o "{args.teacher}" \\')
+        print("    https://github.com/xinntao/Real-ESRGAN/releases/download/"
+              "v0.2.2.4/RealESRGAN_x4plus_anime_6B.pth")
+        print("\n  (~18 MB, from the Real-ESRGAN releases page)")
         return 1
 
     frames = sorted(f for f in os.listdir(raw_dir) if f.lower().endswith(".png"))
@@ -98,11 +95,9 @@ def main() -> int:
     started = time.time()
     sizes: set = set()
     for i, name in enumerate(pending, 1):
-        image = Image.open(os.path.join(raw_dir, name))
+        image = Image.open(os.path.join(raw_dir, name)).convert("RGB")
         sizes.add(image.size)
-        with torch.no_grad():
-            out = model(to_tensor(image).to(device))
-        to_image(out).save(os.path.join(out_dir, name), "PNG")
+        make_target(model, image, device).save(os.path.join(out_dir, name), "PNG")
 
         if i % 20 == 0 or i == len(pending):
             elapsed = time.time() - started
