@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.venv/
+# Corpus and checkpoints are large and machine-specific; the recipe is the
+# thing worth versioning, not the bytes it produced.
+data/raw/*
+data/pairs/*
+!data/*/.gitkeep
+models/*
+!models/.gitkeep
