@@ -158,7 +158,8 @@ class RetroSR(nn.Module):
         h = g.eltwise_sum([h, head_skip], "body_add")
 
         h = g.conv(h, self.tail, "tail")
-        g.pixel_shuffle(h, "shuffle", self.scale)
+        # "input"/"output" are what the on-device loader extracts by.
+        g.pixel_shuffle(h, "shuffle", self.scale, output_name="output")
 
         g.save(param_path, bin_path)
         return g

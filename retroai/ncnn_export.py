@@ -83,9 +83,14 @@ class NcnnGraph:
         return name
 
     def input(self, name: str = "input") -> str:
-        blob = self._new_blob(name)
-        self.layers.append(_Layer("Input", name, [], [blob]))
-        return blob
+        """
+        The input blob keeps the caller's name verbatim, no counter suffix:
+        the runtime looks it up by string, so it is part of the contract
+        between this exporter and the loader.
+        """
+        self.blobs.append(name)
+        self.layers.append(_Layer("Input", "input", [], [name]))
+        return name
 
     def conv(
         self,
@@ -143,9 +148,19 @@ class NcnnGraph:
         self.layers.append(_Layer("Eltwise", name, list(bottoms), [top], "0=1"))
         return top
 
-    def pixel_shuffle(self, bottom: str, name: str, scale: int) -> str:
-        """Sub-pixel shuffle: the only place resolution increases."""
-        top = self._new_blob(name)
+    def pixel_shuffle(self, bottom: str, name: str, scale: int,
+                      output_name: str | None = None) -> str:
+        """
+        Sub-pixel shuffle: the only place resolution increases.
+
+        Pass output_name for the final layer - like the input blob, the name
+        the runtime extracts by has to be fixed rather than generated.
+        """
+        if output_name is None:
+            top = self._new_blob(name)
+        else:
+            top = output_name
+            self.blobs.append(top)
         self.layers.append(_Layer("PixelShuffle", name, [bottom], [top], f"0={scale}"))
         return top
 
