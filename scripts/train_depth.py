@@ -223,14 +223,15 @@ def main() -> int:
     ap.add_argument("--vflip", action="store_true",
                     help="also flip vertically (stops the net learning depth "
                          "from row index - see DepthPairs.__getitem__)")
-    ap.add_argument("--down", type=int, default=2, choices=[1, 2],
+    ap.add_argument("--down", type=int, default=1, choices=[1, 2],
                     help="how far below native the body runs. 2 is the shipped "
                          "model and is NOT shift-equivariant: the strided head "
                          "and the PixelShuffle tail together make the depth a "
                          "function of which lattice the content landed on, "
                          "which is the shimmer seen while walking (measured by "
                          "scripts/probe_shift.py). 1 removes both at 4x the "
-                         "body arithmetic.")
+                         "body arithmetic, and is the default. 2 is kept only "
+                         "so the comparison can be re-run - do not ship it.")
     ap.add_argument("--device", default="auto", choices=["auto", "cuda", "mps", "cpu"])
     ap.add_argument("--allow-cpu", action="store_true",
                     help="train on CPU anyway (roughly 30x slower)")

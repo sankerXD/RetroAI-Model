@@ -53,10 +53,19 @@ import numpy as np
 # ---- constants, mirroring the shipped shader -------------------------------
 LIGHT_DIR = (-0.55, -0.80)   # upper left, the direction HD-2D is always lit from
 RELIEF = 6.0                 # directional light strength
-OCCLUSION = 0.70             # distance haze depth
-HAZE_CAP = 0.30              # ceiling on the haze
+OCCLUSION = 0.55             # distance haze depth
+HAZE_CAP = 0.22              # ceiling on the haze
 HAZE_KNEE = 0.20             # width of the smooth approach to that ceiling
-SHADE_RADIUS = 4             # box radius of the depth read, ~ mip level 3
+# Box radius of the depth read. This is now EXACTLY what the shader does, not
+# an approximation of it: applyShading() used to reach the blurred depth
+# through textureLod(..., 3.0), an 8x8 average anchored to the texture grid,
+# and the comment here called that "~ mip level 3". The two are not the same
+# operation - a box mean translates with its input and an anchored mip does
+# not - and that difference was the wave running up the picture while the
+# player walked. The shader now computes this same sliding box on the worker
+# (boxDepthField in common/depth_profile.h), and tools/check_shading_parity.py
+# compares the two implementations pixel by pixel.
+SHADE_RADIUS = 4
 GRAD_STEP = 6                # native pixels between the gradient's taps
 
 DOF_CENTRE = 0.56            # focus band centre, in normalised y

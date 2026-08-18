@@ -18,7 +18,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--variant", default="base", choices=["tiny", "base", "wide"])
     ap.add_argument("--checkpoint", default=None)
-    ap.add_argument("--down", type=int, default=2, choices=[1, 2])
+    ap.add_argument("--down", type=int, default=1, choices=[1, 2])
     ap.add_argument("--out-dir", default="models")
     args = ap.parse_args()
 

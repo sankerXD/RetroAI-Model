@@ -3,6 +3,7 @@
 这份文档讲**为什么这么做**，以及那些被实测否掉的路线。README 讲这是什么。
 
 > **当前状态：生成式重绘在 GBA 像素画上已被实测否掉，主线转向 HD-2D 光影。**
+> **2026-08-19：移动时的闪烁定位为平移不变性缺失（见结论 ④），`down` 默认改为 1。**
 > 这个仓库保留了完整的探索过程和数据——**失败的记录和成功的一样重要**，否则下一个人会把同样的路重走一遍。
 
 ## 结论摘要
@@ -33,15 +34,22 @@ Depth Anything V2 Small 在真实语料上能正确分开地板/墙体/角色。
 
 时域上是轻度抖动（静止处漂移 0.0124，为移动处的 27%），指数滑动平均即可压住。**深度比生成纹理好救得多**——低频、变化平缓，而 GAN 编造的纹理是高频、每帧不同的。
 
+> **这个 0.0124 后来被证明大半不是估计器噪声，见结论 ④，而"滑动平均即可压住"是错的。** 用同样口径重测（`probe_smoothing.py`，且只取镜头静止的帧对——旧口径把滚动场景对"上下文移动"的正当响应也算成了不稳定）：旧网络 0.01457，修好等变性之后 **0.00618**。差额是混叠，而混叠**滤不掉**。
+
 ## 方法论上的两条教训
 
 **比值不能代替绝对量。** 曾把"硬边 0.1 / 平坦 1.3，相差 13 倍"当作成功证据，但 1.3/255 是 0.5%，肉眼看不出来。比值大而绝对值近零，等于什么都没做。
 
 **先看输出，再建流水线。** 引入任何外部模型当教师或先验，第一步永远是把它的输出打印出来看。这个纪律在两个关键节点上各省了几小时。
 
+**验证必须打在实现上，不是打在实现的模型上。** 这条在这个项目里已经栽过三次：一次是用 numpy 盒均值验证过的 mip LOD-6 补偿，上机毫无效果；一次是 `hd2d.py` 把着色器的深度读建模成 `_box(depth, 4)` 而着色器读的是锚定 mip——**盒均值平移不变、锚定 mip 不平移不变**，于是结论 ④ 那个缺陷在离线**根本照不出来**；一次是这两份实现的光照常数悄悄漂开（`OCCLUSION` 0.70 vs 0.55、`HAZE_CAP` 0.30 vs 0.22），离线预览比真机暗约 10%、逐像素差 19.8/255。
+> 三次的共同点都是"靠人工保持同步"。现在不靠了：App 仓库的 `tools/check_shading_parity.py` 在宿主机编译 `depth_profile.cpp` 和这里的 numpy 逐像素对拍，并逐个比对光照常数，**已接进 Gradle**。
+
 ---
 
 ## 为什么是这个结构
+
+> **以下这一节和下面的算力预算讲的是已删除的重绘网络（RetroSR）**，保留是因为"把预算花在哪"和"画风来自损失函数"这两条结论仍然成立。RetroDepth 的结构见 `retroai/depth.py`，它的关键约束是 `down=1`（结论 ④）。
 
 ```
 head   3x3, 3 -> C
@@ -96,6 +104,8 @@ scripts/
   prepare_uimask.py   生成界面掩膜，训练时从 loss 里排除
   filter_ui_frames.py 另一种做法：整帧丢弃（实测不如掩膜，保留作对照）
   probe_bias.py       验收：喂无几何图像，看网络是否按行号猜深度
+  probe_shift.py      验收：平移画面再平移回来，量光照是否跟着走（结论 ④）
+  probe_smoothing.py  还需要多少时域平均，以及它花多少滞后
   export_depth.py     导出 ncnn 并自检
   preview_hd2d.py     跑一遍完整管线：源图 / 深度 / 面板掩膜 / 结果
   test_temporal.py    深度的时域稳定性
@@ -115,7 +125,9 @@ models/           ncnn 产物（随仓库分发）+ retrodepth_base.pt
 
 **不是**：一个能跑的程序。实时管线在 [RetroAI-Scaler](../RA%20AI%20Render) 里，HD-2D 在那边是合成着色器的一部分。
 
-`retroai/hd2d.py` 是那份 GLSL 的**忠实 CPU 移植**——同样的常数、同样的顺序、同样的算术。它的用处是：不用安卓设备就能读、能画、能量，改动可以先在这里试再写成 GLSL。**两边不一致时以着色器为准，靠人工同步。**
+`retroai/hd2d.py` 是那份 GLSL 的**忠实 CPU 移植**——同样的常数、同样的顺序、同样的算术。它的用处是：不用安卓设备就能读、能画、能量，改动可以先在这里试再写成 GLSL。**两边不一致时以着色器为准**——它才是出货的那份。
+
+**同步不再靠人工。** App 仓库的 `tools/check_shading_parity.py` 每次构建都会比对深度模糊（逐像素）和全部光照常数；不一致就构建失败。这条是买来的教训，见上面方法论第三条。
 
 同理，`panels.py` 和 App 里的 `render/ui_panels.cpp` 是同一条规则的两个实现，**靠人工保持同步**。
 
@@ -132,7 +144,8 @@ uv pip install --python .venv/bin/python -r requirements.txt
 .venv/bin/python scripts/prepare_depth.py --console GBA
 .venv/bin/python scripts/prepare_uimask.py --console GBA
 .venv/bin/python scripts/train_depth.py --console GBA --vflip --vshift 24
-.venv/bin/python scripts/probe_bias.py          # 验收
+.venv/bin/python scripts/probe_bias.py          # 验收：位置先验
+.venv/bin/python scripts/probe_shift.py         # 验收：平移等变性（必须全 0）
 ```
 
 ### 语料

@@ -11,9 +11,13 @@ WHY IT IS SO MUCH CHEAPER THAN THE UPSCALER
 
 Depth is low-frequency. Measured against depth estimated at 960x640, computing
 it at the native 240x160 changes the final shading by 2.17/255 - invisible -
-for a sixteenth of the arithmetic. And it goes further: the body here runs at
-HALF the native resolution and is shuffled back up at the end, because a depth
-field has nothing at 240x160 that it does not also have at 120x80.
+for a sixteenth of the arithmetic.
+
+That argument was once carried one step further, to running the body at HALF
+the native resolution: a depth field has nothing at 240x160 that it does not
+also have at 120x80, so the saving looked free. IT IS NOT FREE. It is paid for
+in shift-equivariance, and that bill arrived as the shading visibly swimming
+while the player walked. See RetroDepth's docstring; down defaults to 1.
 
 Compare the repainting route, where every convolution had to run at full
 native resolution because the whole point was per-pixel detail. That is the
@@ -57,8 +61,9 @@ class RetroDepth(nn.Module):
     Args:
         channels: width, a multiple of 8 - ncnn's fp16 packing degrades to a
             scalar path otherwise, and that costs more than the channels save.
-        blocks: residual blocks (two convolutions each) at half resolution.
-        down: how far the body runs below native.
+        blocks: residual blocks (two convolutions each).
+        down: how far the body runs below native. DEFAULTS TO 1, and the
+            block below is why 2 is not the saving it looks like.
 
     DOWN IS NOT A FREE WIN, WHICH IS WHAT IT SAYS ABOVE AND WHAT IT SAID HERE.
 
@@ -92,7 +97,7 @@ class RetroDepth(nn.Module):
     body, which is where nearly all of it is.
     """
 
-    def __init__(self, channels: int = 32, blocks: int = 4, down: int = 2,
+    def __init__(self, channels: int = 32, blocks: int = 4, down: int = 1,
                  leaky_slope: float = 0.1):
         super().__init__()
         if channels % 8 != 0:
@@ -128,11 +133,11 @@ class RetroDepth(nn.Module):
         where nearly all of the saving comes from.
         """
         c, d = self.channels, self.down
-        at_half = 3 * c * 9                       # head (produces the small map)
-        at_half += self.blocks * 2 * c * c * 9    # body
-        at_half += c * c * 9                      # join
-        at_half += c * (d * d) * 9                # tail
-        return at_half // (d * d)
+        at_body = 3 * c * 9                       # head (produces the body's map)
+        at_body += self.blocks * 2 * c * c * 9    # body
+        at_body += c * c * 9                      # join
+        at_body += c * (d * d) * 9                # tail
+        return at_body // (d * d)
 
     def cost_report(self, width: int = 240, height: int = 160,
                     throughput: float = 236e9) -> str:
@@ -177,7 +182,7 @@ class RetroDepth(nn.Module):
         return g
 
 
-def build(variant: str, down: int = 2) -> RetroDepth:
+def build(variant: str, down: int = 1) -> RetroDepth:
     presets = {
         "tiny": dict(channels=32, blocks=3),
         "base": dict(channels=32, blocks=5),
@@ -200,5 +205,8 @@ def build_from_checkpoint(state, variant: str | None = None,
     checkpoints predating that, and they lose to what the file says.
     """
     variant = state.get("variant", variant or "base")
+    # A checkpoint with no `down` key predates the flag, and everything
+    # trained before it was down=2 - so the LEGACY fallback is 2 even
+    # though the current default is 1.
     down = state.get("down", down if down is not None else 2)
     return build(variant, down=down)
