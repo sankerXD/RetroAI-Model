@@ -123,7 +123,7 @@ models/           ncnn 产物（随仓库分发）+ retrodepth_base.pt
 
 **重绘路线（RetroSR + Real-ESRGAN 蒸馏）的代码已删除**，只保留结论——它在像素画上是结构性失败，留着代码只会让人再走一遍。
 
-**不是**：一个能跑的程序。实时管线在 [RetroAI-Scaler](../RA%20AI%20Render) 里，HD-2D 在那边是合成着色器的一部分。
+**不是**：一个能跑的程序。实时管线在 [RetroAI-Scaler](https://github.com/sankerXD/RetroAI-Scaler) 里，HD-2D 在那边是合成着色器的一部分；那边的 [AGENT.md](https://github.com/sankerXD/RetroAI-Scaler/blob/master/AGENT.md) 是它的工程记录。
 
 `retroai/hd2d.py` 是那份 GLSL 的**忠实 CPU 移植**——同样的常数、同样的顺序、同样的算术。它的用处是：不用安卓设备就能读、能画、能量，改动可以先在这里试再写成 GLSL。**两边不一致时以着色器为准**——它才是出货的那份。
 
