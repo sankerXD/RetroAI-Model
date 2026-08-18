@@ -1,35 +1,64 @@
 # RetroAI-Model
 
-**Models that make retro handheld games look better in real time — trained, exported, and measured.**
-**复古掌机游戏实时画质增强的模型 —— 训练、导出、实测。**
+**Give GB, GBA, FC and SFC games an HD-2D remaster, using a depth map.**
+**用深度图给 GB / GBA / FC / SFC 做 HD-2D 化重置。**
 
-Two networks, both small enough to run every frame on a phone GPU:
-两个网络，都小到可以在手机 GPU 上逐帧运行：
+Estimate depth from the frame, then relight the scene with it: directional
+light, distance haze, a tilt-shift focus band, a little bloom. Old games come
+out looking like they were made now — and it runs every frame on a handheld.
+
+从画面估出深度，再用它重新打光：方向光、距离压暗、移轴景深、一点泛光。
+老游戏因此具备现代游戏的观感——而且在掌机上可以逐帧运行。
+
+## Why it works / 为什么成立
+
+The trick is what it does **not** touch. Every pixel the artist drew stays
+exactly as drawn; only the light on them changes.
+
+关键在于它**不碰什么**。作者画的每一个像素原封不动，变的只有打在上面的光。
+
+That is why this works where AI repainting fails. A repainting model treats
+sprites and bitmap text as compression damage and smooths them away — faces
+dissolve, text turns to nonsense. Lighting is a different dimension entirely and
+never fights the pixel grid.
+
+这正是它能成立、而 AI 重绘失败的原因。重绘模型会把精灵和点阵文字当成压缩痕迹抹平
+——人脸化掉，文字变成乱码。而光照是另一个维度的东西，根本不和像素网格打架。
+
+## What is here / 有什么
 
 | | | |
 |---|---|---|
-| **ESPCN** | luminance super-resolution, 2/3/4/6× | 亮度超分，2/3/4/6 倍 |
 | **RetroDepth** | monocular depth, 0.99 GMAC, ~7 ms | 单目深度估计，0.99 GMAC，约 7 毫秒 |
+| **ESPCN** | luminance super-resolution, 2/3/4/6× | 亮度超分，2/3/4/6 倍 |
+| **`retroai/hd2d.py`** | the lighting pass itself, in numpy | 光照管线本身，numpy 实现 |
 
-Depth is what makes the HD-2D lighting possible: **the artist's pixels are never
-touched, only lit differently.** That is the whole idea, and it is why this works
-where generative repainting did not.
+Both networks are exported to ncnn and ready to load. The depth model is trained
+on GBA frames; another console is the same recipe with its own corpus, and the
+scripts take `--console` throughout.
 
-深度图是 HD-2D 光影的前提：**作者画的像素一个不改，改的只是打在它们身上的光。**
-这也正是它能成立、而生成式重绘失败的原因。
+两个网络都已导出为 ncnn、可直接加载。深度模型是用 GBA 帧训练的；
+换主机就是同一套流程配自己的语料，脚本全程接受 `--console` 参数。
 
 ---
 
 ## What this is / 这是什么
 
-The models and the experiments. **Not a runnable program** — the real-time
-pipeline lives in [Retro-AI-Scaler](../RA%20AI%20Render), where the HD-2D pass is
-a fragment shader. `retroai/hd2d.py` here is the offline prototype that decided
-whether the route was worth taking.
+The models, the pipeline and the experiments. **Not a runnable program** — the
+real-time version lives in [RetroAI-Scaler](../RA%20AI%20Render), an Android
+overlay where the same pass is a fragment shader.
 
-模型和实验本身。**不是一个能跑的程序** —— 实时管线在
-[Retro-AI-Scaler](../RA%20AI%20Render) 里，HD-2D 是那边的片元着色器。
-本仓库的 `retroai/hd2d.py` 是当初用来判断这条路值不值得做的离线原型。
+`retroai/hd2d.py` is a faithful CPU port of that shader: same constants, same
+order, same arithmetic. It exists so the pass can be read, plotted and measured
+without a device, and so a change can be tried here before it is written in
+GLSL. Where the two disagree, the shader is the truth.
+
+模型、管线和实验本身。**不是一个能跑的程序** —— 实时版本在
+[RetroAI-Scaler](../RA%20AI%20Render) 里，那是个安卓覆盖层，同一套 pass 在那边是片元着色器。
+
+`retroai/hd2d.py` 是那份着色器的忠实 CPU 移植：同样的常数、同样的顺序、同样的算术。
+它的意义在于不用设备就能读、能画、能量，改动可以先在这里试再写成 GLSL。
+两边不一致时以着色器为准。
 
 Read [implementation.md](implementation.md) for why each decision was made,
 including the routes that were measured and rejected.

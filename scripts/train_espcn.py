@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ESPCN (Y-channel) trainer + direct NCNN exporter for Retro-AI-Scaler.
+ESPCN (Y-channel) trainer + direct NCNN exporter for RetroAI-Scaler.
 
 Why this exists: generate_espcn_models.py only exported a RANDOMLY INITIALISED
 network. A random ESPCN outputs noise, so the "AI upscale" was never going to

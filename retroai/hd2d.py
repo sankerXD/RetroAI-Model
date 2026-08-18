@@ -2,7 +2,7 @@
 The HD-2D pass: modernise the light, leave the pixels alone.
 
 This is a faithful CPU port of what actually ships, in
-Retro-AI-Scaler's `render/gl_renderer.cpp`. Same constants, same order, same
+RetroAI-Scaler's `render/gl_renderer.cpp`. Same constants, same order, same
 arithmetic - so it can be read, plotted and measured without an Android device,
 and so a change can be tried here before it is written in GLSL. If the two ever
 disagree, the shader is the truth; keep them in step by hand.
