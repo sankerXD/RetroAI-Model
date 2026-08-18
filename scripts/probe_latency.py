@@ -94,7 +94,7 @@ def shift_down(a: np.ndarray, k: int) -> np.ndarray:
 
 
 def run(net, rgb, frames, infer_ms, frame_ms, rate, quantise, reproject,
-        align=False):
+        align=False, measured=False, window=1):
     """
     Steps the display frame by frame and returns the per-frame residual.
 
@@ -105,6 +105,13 @@ def run(net, rgb, frames, infer_ms, frame_ms, rate, quantise, reproject,
     align     bring the history onto the new result's frame BEFORE blending.
               Without this the blend mixes two fields describing scenes several
               pixels apart, which is its own step every time a result lands.
+    measured  estimate the velocity the way the device has to - an INTEGER
+              displacement between consecutive submissions, divided by the
+              interval - instead of being told the true one. This is the
+              difference between what was simulated first and what shipped, and
+              it is where the compensation went wrong on the handheld.
+    window    how many intervals the velocity is averaged over. 1 is a single
+              measurement, which is what shipped.
     """
     depth_cache = {}
 
@@ -117,6 +124,8 @@ def run(net, rgb, frames, infer_ms, frame_ms, rate, quantise, reproject,
 
     hist = None            # blended depth, in the units the device keeps it in
     hist_frame = 0         # which display frame the held depth describes
+    hist_time = 0.0        # and when that frame was captured
+    history = []           # (integer scroll position, time) at each submission
     held = None
     next_result_at = 0.0
     submitted = 0
@@ -137,6 +146,11 @@ def run(net, rgb, frames, infer_ms, frame_ms, rate, quantise, reproject,
                 hist = np.round(hist * 255.0) / 255.0
             held = hist
             hist_frame = submitted
+            hist_time = submitted * frame_ms
+            # The estimator sees whole texels only, and the scene has moved
+            # `submitted` px since frame 0 - so this is exact at submission
+            # instants and says nothing about the moments between them.
+            history.append((submitted, submitted * frame_ms))
             submitted = n                      # next inference starts on this frame
             next_result_at = now + infer_ms
 
@@ -144,8 +158,22 @@ def run(net, rgb, frames, infer_ms, frame_ms, rate, quantise, reproject,
             continue
         depth = held
         if reproject:
-            # The scroll that happened since the frame this depth describes.
-            depth = shift_down(depth, n - hist_frame)
+            if measured:
+                # What the device can actually know: whole-texel displacements
+                # between submissions, over a window, extrapolated forward.
+                # The scene really moves 1 px per display frame, so a single
+                # interval of ~1.2 frames measures 1 or 2 and never 1.2.
+                if len(history) >= 2:
+                    take = history[-(window + 1):]
+                    dpix = take[-1][0] - take[0][0]
+                    dt = (take[-1][1] - take[0][1]) or 1e-6
+                    v = dpix / dt
+                else:
+                    v = 0.0
+                depth = shift_down(depth, int(round(v * (now - hist_time))))
+            else:
+                # The scroll that happened since the frame this depth describes.
+                depth = shift_down(depth, n - hist_frame)
         mul = shading_multiplier(depth)
 
         if prev_mul is not None:
@@ -187,6 +215,9 @@ def main() -> int:
         "reprojected (uint8, 0.55)":           dict(rate=0.55, quantise=True,  reproject=True),
         "reprojected (float, 0.55)":           dict(rate=0.55, quantise=False, reproject=True),
         "reprojected + ALIGNED blend":         dict(rate=0.55, quantise=True,  reproject=True, align=True),
+        "AS SHIPPED: measured v, 1 interval":  dict(rate=0.55, quantise=True,  reproject=True, measured=True, window=1),
+        "  measured v, averaged over 4":       dict(rate=0.55, quantise=True,  reproject=True, measured=True, window=4),
+        "  measured v, averaged over 8":       dict(rate=0.55, quantise=True,  reproject=True, measured=True, window=8),
     }
     out = {k: [] for k in cases}
 
