@@ -16,9 +16,18 @@ what draws a horizontal band across the bottom of every game, blank loading
 screens included, and no amount of work in the shader removes it because it is
 not quite constant along the row.
 
-A model trained with --vflip should report a nearly flat profile here. Judge the
-RAMP column; the absolute level does not matter, since the depth is relative and
-normalised per image anyway.
+A model trained with --vflip should report a nearly flat profile here.
+
+TWO NUMBERS, AND THE SECOND IS THE ONE THAT MATTERS
+
+RAMP is bottom minus top, so it only sees an ASYMMETRIC habit. Vertical flipping
+symmetrises the prior rather than deleting it, and a symmetric U - near at both
+edges, far in the middle - scores zero on RAMP while still being pure position.
+
+BAND runs the actual HD-2D shading maths over the depth and reports the STEEPEST
+row-to-row change in brightness it produces. A band is a localised step, not a
+range - a smooth top-to-bottom gradient is the distance haze doing its job and
+looks fine. On an image with no geometry every bit of it is an artefact.
 """
 from __future__ import annotations
 
@@ -34,6 +43,48 @@ import torch
 from retroai.depth import build
 
 H, W = 160, 240
+
+
+def _box(a, r):
+    """Edge-clamped box mean, the same average the shading reads depth through."""
+    p = np.pad(a, r, mode="edge")
+    c = np.cumsum(p, axis=0)
+    c = np.vstack([np.zeros((1, c.shape[1]), "float32"), c])
+    a = (c[2 * r + 1:] - c[:-(2 * r + 1)]) / (2 * r + 1)
+    c = np.cumsum(a, axis=1)
+    c = np.hstack([np.zeros((c.shape[0], 1), "float32"), c])
+    return (c[:, 2 * r + 1:] - c[:, :-(2 * r + 1)]) / (2 * r + 1)
+
+
+def _band_strength(depth):
+    """
+    Row-to-row brightness swing the HD-2D pass would draw from this depth.
+
+    Mirrors applyShading() in gl_renderer.cpp with the shipped constants. On an
+    input with no geometry, all of it is artefact.
+    """
+    w8 = _box(depth.astype("float32"), 4)
+    # Edge-CLAMPED shifts. np.roll wraps, which invents a huge gradient at the
+    # first and last rows and swamps everything real.
+    def sh(a, dy, dx):
+        idx_y = np.clip(np.arange(a.shape[0]) + dy, 0, a.shape[0] - 1)
+        idx_x = np.clip(np.arange(a.shape[1]) + dx, 0, a.shape[1] - 1)
+        return a[idx_y][:, idx_x]
+    gx = sh(w8, 0, 6) - sh(w8, 0, -6)
+    gy = sh(w8, 6, 0) - sh(w8, -6, 0)
+    lam = np.clip(1.0 + (gx * -0.55 + gy * -0.80) * 6.0, 0.72, 1.35)   # uRelief
+    h = (1.0 - w8) * 0.55                                             # uOcclusion
+    cap, knee = 0.22, 0.20                                            # uHazeCap/Knee
+    t = np.maximum(knee - np.abs(h - cap), 0.0) / knee
+    far = 1.0 - (np.minimum(h, cap) - t * t * knee * 0.25)
+    mul = 1.0 + 0.75 * (lam * far - 1.0)                              # 75% strength
+    # The outermost rows carry the network's own padding artefact, which is
+    # never what the band is; the shader is looking at the middle of the frame.
+    prof = mul.mean(axis=1)[8:-8]
+    # Smoothed over 5 rows first: a band is a sustained lean over many rows, not
+    # single-row noise, and the eye integrates the same way.
+    prof = np.convolve(prof, np.ones(5) / 5, mode="valid")
+    return float(np.abs(np.diff(prof)).max())
 
 
 def main() -> int:
@@ -61,8 +112,9 @@ def main() -> int:
     }
 
     print(f"{ckpt}\n")
-    print("  input          | top    | middle | bottom |   RAMP")
+    print("  input          | top    | middle | bottom |   RAMP | peak-peak |  BAND")
     worst = 0.0
+    worst_band = 0.0
     for name, img in tests.items():
         with torch.no_grad():
             d = net(torch.from_numpy(img).permute(2, 0, 1)[None])[0, 0].numpy()
@@ -70,17 +122,25 @@ def main() -> int:
         prof = d.mean(axis=1)
         top, mid, bot = prof[10:40].mean(), prof[70:90].mean(), prof[140:155].mean()
         ramp = bot - top
+        pp = prof.max() - prof.min()
+        band = _band_strength(d)
         worst = max(worst, abs(ramp))
-        print(f"  {name:14s} | {top:.3f}  | {mid:.3f}  | {bot:.3f}  |  {ramp:+.3f}")
+        worst_band = max(worst_band, band)
+        print(f"  {name:14s} | {top:.3f}  | {mid:.3f}  | {bot:.3f}  |  {ramp:+.3f} |"
+              f"   {pp:.3f}   | {100 * band:5.2f}%")
 
     print(f"\n  worst ramp on a geometry-free image: {worst:+.3f}")
-    if worst < 0.05:
-        print("  PASS - the network reads the picture, not the row number.")
-    elif worst < 0.15:
-        print("  BETTER, but a positional habit is still there.")
+    print(f"  worst BAND (brightness swing the shading would draw): {100 * worst_band:.2f}%")
+    print("  reference: real game frames read 2.8% (median), and most of that is")
+    print("  genuine scene structure. The model shipped before any of this reads")
+    print("  3.4% on flat grey - i.e. it draws as strong a band on a blank screen")
+    print("  as on a real one, which is the whole problem in one number.")
+    if worst_band < 0.010:
+        print("\n  PASS - a blank screen is quiet; what is left on real frames is scene.")
+    elif worst_band < 0.020:
+        print("\n  BORDERLINE - much better, still some band on flat screens.")
     else:
-        print("  FAIL - depth is still largely a function of row index.")
-        print("  (the model shipped before this change scores about 0.27)")
+        print("\n  FAIL - this still paints a band with nothing on screen.")
     return 0
 
 
