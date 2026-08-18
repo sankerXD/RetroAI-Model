@@ -33,9 +33,14 @@ retroai/hd2d.py models that depth read as _box(depth, 4) - a separable box mean
 at full resolution, commented as "~ mip level 3". It is not mip level 3. A box
 mean is shift-INVARIANT: translate the input and the output translates with it.
 An anchored mip is not. Every offline evaluation of this pass has therefore run
-against a filter that cannot exhibit the defect, which is section 13.5's lesson
-about the LOD-6 base texture arriving a second time: A MODEL OF THE
-IMPLEMENTATION IS NOT THE IMPLEMENTATION.
+against a filter that cannot exhibit the defect.
+
+That is the same mistake twice. An earlier attempt to remove a horizontal band
+took its wide average from mip level 6, was validated against an edge-clamped
+box mean written in numpy, and did nothing whatsoever on the device - because
+the numpy and the GL were not the same operation either. A MODEL OF THE
+IMPLEMENTATION IS NOT THE IMPLEMENTATION, and the app repository now compares
+the two on every build rather than by hand.
 
 WHAT THE NUMBERS MEAN
 

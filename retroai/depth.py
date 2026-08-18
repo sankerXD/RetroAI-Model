@@ -84,8 +84,9 @@ class RetroDepth(nn.Module):
         ratio        6.7
 
     That is a period-2 square wave, not noise, and it is why every temporal
-    remedy in section 13.3 landed on the same lag/flicker curve: averaging a
-    deterministic oscillation trades amplitude for lag at exactly one rate.
+    remedy tried against it landed on one lag/flicker curve with no way off it:
+    averaging a deterministic oscillation trades its amplitude for lag at
+    exactly one rate, so there was never a second dimension to search.
     It is also why the --vshift augmentation improved the shift test without
     moving the flicker at all - integer-shift augmentation AVERAGES the two
     phases, it cannot merge them. The aliasing is in the operator, not in the

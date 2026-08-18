@@ -39,18 +39,35 @@ uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python -r requirements.txt
 
 .venv/bin/python scripts/train_espcn.py --scales 6      # no data required
-.venv/bin/python scripts/probe_bias.py                  # positional bias in the depth net
-.venv/bin/python scripts/probe_shift.py                 # does the shading hold still when the picture scrolls
-.venv/bin/python scripts/probe_smoothing.py             # how much temporal averaging is still warranted
+.venv/bin/python scripts/probe_bias.py
+.venv/bin/python scripts/probe_shift.py
+.venv/bin/python scripts/probe_smoothing.py
+.venv/bin/python scripts/probe_latency.py
 ```
 
-The three probes are the acceptance tests, and none of them needs the handheld.
-`probe_shift` is the one that matters most: a depth net that is not equivariant
-to integer translation makes the lighting swim while the player walks, and no
-amount of temporal filtering removes it — see AGENT.md 13.11 in the app repo.
+The probes are the acceptance tests and none of them needs the handheld. Each
+reports named figures; these are the ones to read.
 
-三个探针就是验收标准，都不需要真机。`probe_shift` 最关键：深度网络若对整像素平移
-不等变，玩家走动时光影就会游动，而且**任何时域滤波都压不掉**——见 App 仓库 AGENT.md 13.11。
+四个探针就是验收标准，都不需要真机。每个都会打印一组带名字的指标，要看的是这些：
+
+| script | figure / 指标 | pass / 判据 |
+|---|---|---|
+| `probe_bias` | `RAMP`, `peak-peak`, `BAND` | near zero on inputs with no geometry — anything it reports there came from the weights, not the picture / 喂无几何图像时应接近 0，凡有输出都只能来自权重 |
+| `probe_shift` | `net depth` | **exactly 0 at every shift** in the interior. The ~0.0006 left at the default margin is the convolutions' zero padding at the frame edge, not the network / 内部区域**每个位移都必须是 0**；默认边距下残留的 ~0.0006 是边框零填充，不是网络 |
+| `probe_shift` | `mip read` vs `sliding box` | the shading's own shift-variance, with the depth held perfect. `sliding box` is flat; `mip read` is a period-8 triangle / 固定深度下着色器自身的平移变异性 |
+| `probe_smoothing` | `estimator noise` | what temporal averaging actually has to suppress, measured on camera-still pairs only / 时域平均真正需要压制的量，只在镜头静止的帧对上量 |
+| `probe_smoothing` | `shimmer left` / `lag behind truth` | the two costs of each blend rate, so the rate is picked from both / 每档混合率的两笔代价，据此取值 |
+| `probe_latency` | per-frame residual, `mean` / `worst frame` | how far the shading drifts from the picture between inference results / 两次推理结果之间光影与画面脱节多少 |
+
+`probe_shift` is the one that matters most: a depth net that is not equivariant
+to integer translation makes the lighting swim while the player walks, and **no
+amount of temporal filtering removes it** — averaging a deterministic
+oscillation trades its amplitude for lag at exactly one rate. Save arithmetic by
+reducing `--variant`/blocks, never by raising `--down`.
+
+`probe_shift` 最关键：深度网络若对整像素平移不等变，玩家走动时光影就会游动，而且
+**任何时域滤波都压不掉**——对确定性振荡做平均，压幅度和拖滞后是同一个系数。要省算力
+就减 `--variant`／blocks，**不要动 `--down`**。
 
 `models/` ships the exported ncnn pairs, ready to load.
 `models/` 里是导出好的 ncnn 文件，可直接加载。
