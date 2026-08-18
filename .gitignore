@@ -3,19 +3,16 @@ __pycache__/
 .venv/
 .DS_Store
 
+# The corpus is frames captured from commercial games, plus everything derived
+# from them. Not ours to redistribute - see the README.
+data/
+
+# Checkpoints are large and reproducible from the recipe. The exported ncnn
+# pairs are the product and stay; so does the one .pt anyone would want to
+# fine-tune from.
+models/*.pt
+!models/retrodepth_base.pt
+
 # A stray copy of an older checkpoint from before models/ was the home for
 # them. Kept on disk, out of the repo.
 depth models/
-# Corpus and checkpoints are large and machine-specific; the recipe is the
-# thing worth versioning, not the bytes it produced.
-data/raw/*
-data/pairs/*
-!data/*/.gitkeep
-# Checkpoints and intermediate variants are large and are reproducible from
-# the recipe. The exception is the model that actually ships: a repo about a
-# model that does not contain it is a strange thing.
-models/*
-!models/.gitkeep
-!models/retrodepth_base.pt
-!models/retrodepth_base.param
-!models/retrodepth_base.bin

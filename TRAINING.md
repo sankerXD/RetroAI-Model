@@ -8,15 +8,15 @@
 retroai/          代码
 scripts/          脚本
 requirements.txt
-data/raw/GBA/     833 张原生帧
-data/depth/GBA/   833 张深度目标（已生成好）
+data/raw/GBA/     原生帧
+data/depth/GBA/   深度目标（prepare_depth.py 生成）
+data/uimask/GBA/  界面掩膜（prepare_uimask.py 生成）
 ```
 
 **不需要拷**：
 
 | 目录 | 为什么不需要 |
 |---|---|
-| `data/pairs/` | 112 MB，是被否掉的重绘方案的产物 |
 | `models/teacher/` | 只有生成深度目标时才用，那步已经做完了 |
 | `data/raw/GBA_rejected/` | 清洗时剔除的废图 |
 | `.venv/` | 平台相关，必须在台式机上重建 |

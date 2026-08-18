@@ -28,8 +28,26 @@ from __future__ import annotations
 
 import torch.nn as nn
 
-from .model import ResidualBlock
 from .ncnn_export import ACT_LEAKY_RELU, NcnnGraph
+
+
+class ResidualBlock(nn.Module):
+    """
+    conv -> act -> conv, added back to the input.
+
+    No BatchNorm, deliberately. It costs memory and time, and in
+    super-resolution it is known to introduce artefacts while removing the
+    range flexibility the task needs (EDSR dropped it for exactly this).
+    """
+
+    def __init__(self, channels: int, leaky_slope: float = 0.1):
+        super().__init__()
+        self.conv1 = nn.Conv2d(channels, channels, 3, padding=1)
+        self.conv2 = nn.Conv2d(channels, channels, 3, padding=1)
+        self.act = nn.LeakyReLU(leaky_slope, inplace=True)
+
+    def forward(self, x):
+        return x + self.conv2(self.act(self.conv1(x)))
 
 
 class RetroDepth(nn.Module):
