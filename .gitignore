@@ -16,3 +16,8 @@ models/*.pt
 # A stray copy of an older checkpoint from before models/ was the home for
 # them. Kept on disk, out of the repo.
 depth models/
+
+# Source screenshots for the README figure. The composed comparison.png is what
+# the repo publishes; the raw captures stay local.
+pictures/*
+!pictures/comparison.png
