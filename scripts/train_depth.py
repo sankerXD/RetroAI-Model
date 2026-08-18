@@ -55,9 +55,10 @@ class DepthPairs(Dataset):
     """Frames with their teacher depth, paired by filename."""
 
     def __init__(self, raw_dir: str, depth_dir: str, names: list[str], augment: bool,
-                 vflip: bool = False):
+                 vflip: bool = False, mask_dir: str | None = None):
         self.raw_dir = raw_dir
         self.depth_dir = depth_dir
+        self.mask_dir = mask_dir
         self.names = names
         self.augment = augment
         self.vflip = vflip
@@ -72,11 +73,23 @@ class DepthPairs(Dataset):
         depth = np.asarray(Image.open(os.path.join(self.depth_dir, name)).convert("L"),
                            dtype="float32") / 255.0
 
+        # Interface panels are not geometry and the teacher's depth for them is
+        # meaningless, so they are excluded from the loss rather than the frame
+        # being thrown away - see scripts/prepare_uimask.py.
+        mask = None
+        if self.mask_dir:
+            mp = os.path.join(self.mask_dir, name)
+            if os.path.exists(mp):
+                mask = np.asarray(Image.open(mp).convert("L"),
+                                  dtype="float32") / 255.0
+
         # Depth is flip-equivariant, so mirroring image and target together is
         # always valid.
         if self.augment and np.random.rand() < 0.5:
             rgb = rgb[:, ::-1].copy()
             depth = depth[:, ::-1].copy()
+            if mask is not None:
+                mask = mask[:, ::-1].copy()
 
         # Vertical flip was deliberately left out here, on the reasoning that
         # "the relationship between height in frame and distance is exactly what
@@ -99,24 +112,50 @@ class DepthPairs(Dataset):
         if self.augment and self.vflip and np.random.rand() < 0.5:
             rgb = rgb[::-1].copy()
             depth = depth[::-1].copy()
+            if mask is not None:
+                mask = mask[::-1].copy()
 
+        if mask is None:
+            mask = np.ones_like(depth)
         return (torch.from_numpy(rgb).permute(2, 0, 1),
-                torch.from_numpy(depth)[None])
+                torch.from_numpy(depth)[None],
+                torch.from_numpy(mask)[None])
 
 
-def gradient_loss(pred: torch.Tensor, target: torch.Tensor, scales: int = 3) -> torch.Tensor:
+def _masked_mean(x: torch.Tensor, m: torch.Tensor | None) -> torch.Tensor:
+    """Mean of x over the entries m marks valid; plain mean when m is None."""
+    if m is None:
+        return x.mean()
+    total = m.sum()
+    if total.item() == 0:
+        return x.sum() * 0.0
+    return (x * m).sum() / total
+
+
+def gradient_loss(pred: torch.Tensor, target: torch.Tensor,
+                  mask: torch.Tensor | None = None, scales: int = 3) -> torch.Tensor:
     """L1 between the two fields' gradients, at several scales."""
     total = pred.new_zeros(())
-    a, b = pred, target
+    a, b, m = pred, target, mask
     for _ in range(scales):
+        # A difference is only supervised when BOTH of its pixels are, so the
+        # mask is combined with its own shift rather than sampled once.
+        mx = None if m is None else m[..., :, 1:] * m[..., :, :-1]
+        my = None if m is None else m[..., 1:, :] * m[..., :-1, :]
         total = total + (
-            (a[..., :, 1:] - a[..., :, :-1] - (b[..., :, 1:] - b[..., :, :-1])).abs().mean()
-            + (a[..., 1:, :] - a[..., :-1, :] - (b[..., 1:, :] - b[..., :-1, :])).abs().mean()
+            _masked_mean((a[..., :, 1:] - a[..., :, :-1]
+                          - (b[..., :, 1:] - b[..., :, :-1])).abs(), mx)
+            + _masked_mean((a[..., 1:, :] - a[..., :-1, :]
+                            - (b[..., 1:, :] - b[..., :-1, :])).abs(), my)
         )
         if a.shape[-1] < 16 or a.shape[-2] < 16:
             break
         a = F.avg_pool2d(a, 2)
         b = F.avg_pool2d(b, 2)
+        if m is not None:
+            # Only pool down cells that are entirely valid - a half-masked cell
+            # still carries the panel's edge, which is the thing being avoided.
+            m = (F.avg_pool2d(m, 2) >= 1.0).float()
     return total / scales
 
 
@@ -124,7 +163,7 @@ def save_samples(model, loader, device, epoch: int, count: int = 3) -> None:
     model.eval()
     rows = []
     with torch.no_grad():
-        for rgb, depth in loader:
+        for rgb, depth, _mask in loader:
             pred = model(rgb.to(device)).clamp(0, 1).cpu()
             for i in range(min(count - len(rows), rgb.shape[0])):
                 frame = (rgb[i].permute(1, 2, 0).numpy() * 255).astype("uint8")
@@ -208,10 +247,19 @@ def main() -> int:
         print("\nIf this machine genuinely has no GPU, pass --allow-cpu.")
         return 1
 
+    mask_dir = os.path.join("data", "uimask", args.console)
+    if os.path.isdir(mask_dir):
+        print(f"masking interface panels out of the loss, from {mask_dir}")
+    else:
+        print(f"no {mask_dir} - every pixel supervised. Run "
+              f"scripts/prepare_uimask.py to exclude dialogue boxes.")
+        mask_dir = None
+
     train_loader = DataLoader(DepthPairs(raw_dir, depth_dir, train, augment=True,
-                                        vflip=args.vflip),
+                                        vflip=args.vflip, mask_dir=mask_dir),
                               batch_size=args.batch, shuffle=True, drop_last=True)
-    val_loader = DataLoader(DepthPairs(raw_dir, depth_dir, val, augment=False),
+    val_loader = DataLoader(DepthPairs(raw_dir, depth_dir, val, augment=False,
+                                       mask_dir=mask_dir),
                             batch_size=args.batch)
 
     model = build(args.variant).to(device)
@@ -220,7 +268,11 @@ def main() -> int:
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
 
     os.makedirs("models", exist_ok=True)
-    ckpt_path = os.path.join("models", f"retrodepth_{args.variant}.pt")
+    # A short run is a smoke test, not a model. Writing it to the real
+    # checkpoint path overwrites weights that took a proper run to produce and
+    # that models/ being gitignored makes unrecoverable.
+    suffix = "_smoke" if args.epochs < 20 else ""
+    ckpt_path = os.path.join("models", f"retrodepth_{args.variant}{suffix}.pt")
     start_epoch = 0
     best = float("inf")
     if args.resume and os.path.isfile(ckpt_path):
@@ -238,10 +290,11 @@ def main() -> int:
         started = time.time()
         model.train()
         running = 0.0
-        for rgb, depth in train_loader:
-            rgb, depth = rgb.to(device), depth.to(device)
+        for rgb, depth, mask in train_loader:
+            rgb, depth, mask = rgb.to(device), depth.to(device), mask.to(device)
             pred = model(rgb)
-            loss = F.l1_loss(pred, depth) + args.grad_weight * gradient_loss(pred, depth)
+            loss = (_masked_mean((pred - depth).abs(), mask)
+                    + args.grad_weight * gradient_loss(pred, depth, mask))
             opt.zero_grad()
             loss.backward()
             opt.step()
@@ -251,11 +304,11 @@ def main() -> int:
         model.eval()
         val_loss = 0.0
         with torch.no_grad():
-            for rgb, depth in val_loader:
-                rgb, depth = rgb.to(device), depth.to(device)
+            for rgb, depth, mask in val_loader:
+                rgb, depth, mask = rgb.to(device), depth.to(device), mask.to(device)
                 pred = model(rgb)
-                val_loss += (F.l1_loss(pred, depth)
-                             + args.grad_weight * gradient_loss(pred, depth)).item()
+                val_loss += (_masked_mean((pred - depth).abs(), mask)
+                             + args.grad_weight * gradient_loss(pred, depth, mask)).item()
         val_loss /= max(1, len(val_loader))
         sched.step()
 

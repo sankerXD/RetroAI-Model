@@ -45,14 +45,23 @@ Linux 把 `.venv\Scripts\` 换成 `.venv/bin/`。
 
 ## 3. 训练
 
-**先过滤掉底部大对话框的帧**（可逆，走 `--restore` 撤销）：
+**先标出界面面板**（不丢帧，只是不在那些像素上算 loss）：
 
 ```
-.venv\Scripts\python scripts/filter_ui_frames.py --console GBA           # 先看报告
-.venv\Scripts\python scripts/filter_ui_frames.py --console GBA --apply
+.venv\Scripts\python scripts/prepare_uimask.py --console GBA
 ```
 
-对话框不是几何。教师会把它标成"极近"，于是每一张底部有框的帧都在教网络"屏幕下方就是近"。实测 833 张里 130 张（16%）命中。
+对话框不是几何，教师会把它标成"极近"，于是每一张底部有框的帧都在教网络"屏幕下方就是近"。
+
+**不要用 `filter_ui_frames.py` 丢帧**——实测掩膜更好：
+
+| | 教师的上下斜坡 |
+|---|---|
+| 833 张全部像素都监督 | +0.494 |
+| 丢掉 576 张之外的（少 31% 数据） | +0.420（−15%） |
+| **833 张全留，只排除面板像素** | **+0.408（−18%）** |
+
+掩膜去掉的偏置更多，代价只是 16% 的**像素**而不是 31% 的**帧**，在这么小的语料上很重要。`filter_ui_frames.py` 保留着，但只有想做对照实验时才用。
 
 ```
 .venv\Scripts\python scripts/train_depth.py --console GBA --vflip

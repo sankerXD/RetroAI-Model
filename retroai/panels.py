@@ -31,10 +31,38 @@ MIN_W = 40         # a panel border must run this far
 MIN_H = 10         # and enclose at least this many rows
 SIDE_COVER = 0.55  # fraction of the height the side borders must span
 X_TOL = 3          # how far the two horizontal runs may disagree at the ends
+MAX_GAP = 5        # a border interrupted by this many pixels is still one border
+
+
+def _close(flags, gap):
+    """
+    Fill short false gaps flanked by true on both sides.
+
+    A panel border is interrupted wherever its colour happens to match what is
+    behind it, which on pixel art happens constantly - a few pixels out of a
+    240-wide edge. Without this the run splits, neither half lines up with the
+    opposite border, and an obvious full-width dialogue box is missed entirely.
+    """
+    f = list(flags)
+    n = len(f)
+    i = 0
+    while i < n:
+        if f[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and not f[j]:
+            j += 1
+        if 0 < i and j < n and j - i <= gap:
+            for k in range(i, j):
+                f[k] = True
+        i = j
+    return f
 
 
 def _runs(flags, min_len):
     """Maximal true runs of at least min_len, as (start, end_inclusive)."""
+    flags = _close(flags, MAX_GAP)
     out = []
     n = len(flags)
     i = 0
