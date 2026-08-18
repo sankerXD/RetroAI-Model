@@ -28,7 +28,7 @@ import numpy as np
 
 EDGE = 0.16        # luma step that counts as a border pixel
 MIN_W = 40         # a panel border must run this far
-MIN_H = 10         # and enclose at least this many rows
+MIN_H = 6          # and enclose at least this many rows
 SIDE_COVER = 0.55  # fraction of the height the side borders must span
 X_TOL = 3          # how far the two horizontal runs may disagree at the ends
 MAX_GAP = 5        # a border interrupted by this many pixels is still one border

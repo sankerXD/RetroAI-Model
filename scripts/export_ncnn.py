@@ -28,7 +28,7 @@ from retroai.model import build
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--variant", default="base", choices=["small", "base", "large"])
-    ap.add_argument("--scale", type=int, default=4, choices=[2, 3, 4])
+    ap.add_argument("--scale", type=int, default=4, choices=[2, 3, 4, 6])
     ap.add_argument("--checkpoint", default=None, help="trained weights; random if omitted")
     ap.add_argument("--out-dir", default="models")
     args = ap.parse_args()

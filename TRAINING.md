@@ -67,6 +67,13 @@ Linux 把 `.venv\Scripts\` 换成 `.venv/bin/`。
 .venv\Scripts\python scripts/train_depth.py --console GBA --vflip --vshift 24
 ```
 
+ESPCN 是另一套，用合成矢量场景训练，不需要语料：
+
+```
+.venv\Scripts\python scripts/train_espcn.py --scales 6
+.venv\Scripts\python scripts/train_espcn.py --out "..\RA AI Render\app\src\main\assets\models"
+```
+
 **`--vflip` 是真正解决底部暗带的那一半。** 过滤只去掉约 29% 的竖直斜坡，剩下的 +0.458 是教师自己的照片先验（画面下方是地面，地面就近），它在干净的场景帧上照样存在，而且**每一帧都一致**——于是网络学的是"第几行"而不是画面内容。证据：训练好的网络喂一张**纯灰图**（没有任何几何）仍然输出上远下近的斜坡，纯黑图上下差 +0.30。
 
 **`--vshift` 比 `--vflip` 更彻底，两个一起用。** 翻转只能把位置先验**对称化**——网络照样可以学"两端近、中间远"，实测重训后的模型在无内容输入上正好返回一个 U 形。随机上下平移让行号**完全不携带信息**，这才是目标。滑入的那一条没有有效目标，直接从 loss 里剔除（不是拿猜的值去填）。
