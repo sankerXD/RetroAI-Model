@@ -10,6 +10,15 @@ out looking like they were made now — and it runs every frame on a handheld.
 从画面估出深度，再用它重新打光：方向光、距离压暗、移轴景深、一点泛光。
 老游戏因此具备现代游戏的观感——而且在掌机上可以逐帧运行。
 
+![Original, HD-2D and ESPCN compared](pictures/comparison.png)
+
+Captured on an AYANEO Pocket FIT Elite at 120 fps. **HD-2D** relights the scene
+from an estimated depth map; **ESPCN** is the luminance super-resolution path,
+reconstructing at exactly the factor the screen draws.
+
+实机截图（AYANEO Pocket FIT Elite，120 fps）。**HD-2D** 用估出的深度重新打光；
+**ESPCN** 是亮度超分那条路径，按屏幕实际绘制的倍率重建。
+
 ## Why it works / 为什么成立
 
 The trick is what it does **not** touch. Every pixel the artist drew stays
