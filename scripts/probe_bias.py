@@ -40,7 +40,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import numpy as np
 import torch
 
-from retroai.depth import build
+from retroai.depth import build_from_checkpoint
 
 H, W = 160, 240
 
@@ -134,8 +134,8 @@ def main() -> int:
         print(f"no checkpoint at {ckpt}")
         return 1
 
-    net = build(args.variant)
     state = torch.load(ckpt, map_location="cpu")
+    net = build_from_checkpoint(state, args.variant)
     net.load_state_dict(state.get("model", state.get("state_dict", state)))
     net.eval()
 

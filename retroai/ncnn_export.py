@@ -99,6 +99,7 @@ class NcnnGraph:
         name: str,
         activation: int = ACT_NONE,
         leaky_slope: float = 0.1,
+        output_name: str | None = None,
     ) -> str:
         """
         Appends a torch.nn.Conv2d.
@@ -106,6 +107,10 @@ class NcnnGraph:
         The activation is folded into the convolution (param 9) rather than
         emitted as its own layer: it saves a blob and ncnn runs it inside the
         same kernel.
+
+        Pass output_name when the convolution IS the last layer - as with
+        pixel_shuffle, the blob the runtime extracts by has to carry a fixed
+        name rather than a generated one.
         """
         out_ch = conv.out_channels
         k = conv.kernel_size[0]
@@ -119,7 +124,11 @@ class NcnnGraph:
         if conv.stride[0] != conv.stride[1]:
             raise ValueError(f"{name}: only square strides are supported")
 
-        top = self._new_blob(name)
+        if output_name is None:
+            top = self._new_blob(name)
+        else:
+            top = output_name
+            self.blobs.append(top)
         # 0=out 1=kernel 2=dilation 3=stride 4=pad 5=has_bias 6=weight_count
         params = (
             f"0={out_ch} 1={k} 2=1 3={stride} 4={pad} 5=1 6={conv.weight.numel()}"

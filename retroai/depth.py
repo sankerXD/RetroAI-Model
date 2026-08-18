@@ -58,8 +58,38 @@ class RetroDepth(nn.Module):
         channels: width, a multiple of 8 - ncnn's fp16 packing degrades to a
             scalar path otherwise, and that costs more than the channels save.
         blocks: residual blocks (two convolutions each) at half resolution.
-        down: how far the body runs below native. 2 is a free win; 4 starts to
-            lose the silhouettes that the occlusion term reads.
+        down: how far the body runs below native.
+
+    DOWN IS NOT A FREE WIN, WHICH IS WHAT IT SAYS ABOVE AND WHAT IT SAID HERE.
+
+    It costs shift-equivariance, and that turned out to be the whole of the
+    shimmer seen while walking. Both ends of the network are aliased at down=2:
+    the head is a 3x3 stride-2 convolution, which samples on even positions
+    with no low-pass in front of it, and the tail synthesises the 2x2 output
+    phases from DIFFERENT CHANNELS of the same half-resolution map, with
+    nothing tying those channels to each other. Scroll the picture one pixel
+    and a given piece of scene geometry is analysed on the other lattice and
+    rebuilt by the other channel.
+
+    Measured on 48 corpus frames (scripts/probe_shift.py), depth error after
+    shifting the input and shifting the answer back:
+
+        odd shifts   0.0274      <- content sits on the other phase
+        even shifts  0.0041      <- content sits where it was
+        ratio        6.7
+
+    That is a period-2 square wave, not noise, and it is why every temporal
+    remedy in section 13.3 landed on the same lag/flicker curve: averaging a
+    deterministic oscillation trades amplitude for lag at exactly one rate.
+    It is also why the --vshift augmentation improved the shift test without
+    moving the flicker at all - integer-shift augmentation AVERAGES the two
+    phases, it cannot merge them. The aliasing is in the operator, not in the
+    weights, so no amount of data teaches it away.
+
+    At down=1 the head is stride 1 and PixelShuffle(1) is the identity, so the
+    network is a stack of stride-1 convolutions and is exactly equivariant to
+    integer translation by construction. It costs down^2 the arithmetic in the
+    body, which is where nearly all of it is.
     """
 
     def __init__(self, channels: int = 32, blocks: int = 4, down: int = 2,
@@ -74,7 +104,8 @@ class RetroDepth(nn.Module):
         self.leaky_slope = leaky_slope
 
         # Strided head: downsampling and feature extraction in one layer, so
-        # nothing is ever computed at full resolution.
+        # nothing is ever computed at full resolution. At down=1 this is a
+        # plain stride-1 convolution and the aliasing above does not arise.
         self.head = nn.Conv2d(3, channels, 3, stride=down, padding=1)
         self.body = nn.ModuleList(
             [ResidualBlock(channels, leaky_slope) for _ in range(blocks)]
@@ -132,14 +163,21 @@ class RetroDepth(nn.Module):
 
         h = g.conv(h, self.body_join, "body_join")
         h = g.eltwise_sum([h, head_skip], "body_add")
-        h = g.conv(h, self.tail, "tail")
-        g.pixel_shuffle(h, "shuffle", self.down, output_name="output")
+        if self.down == 1:
+            # PixelShuffle(1) is the identity. Emitting it anyway would leave a
+            # layer in the graph whose only job is to be a no-op, and the tail
+            # already produces the single output channel - so the tail simply
+            # writes the blob the runtime extracts by name.
+            g.conv(h, self.tail, "tail", output_name="output")
+        else:
+            h = g.conv(h, self.tail, "tail")
+            g.pixel_shuffle(h, "shuffle", self.down, output_name="output")
 
         g.save(param_path, bin_path)
         return g
 
 
-def build(variant: str) -> RetroDepth:
+def build(variant: str, down: int = 2) -> RetroDepth:
     presets = {
         "tiny": dict(channels=32, blocks=3),
         "base": dict(channels=32, blocks=5),
@@ -147,4 +185,20 @@ def build(variant: str) -> RetroDepth:
     }
     if variant not in presets:
         raise ValueError(f"unknown variant '{variant}', pick from {list(presets)}")
-    return RetroDepth(**presets[variant])
+    return RetroDepth(down=down, **presets[variant])
+
+
+def build_from_checkpoint(state, variant: str | None = None,
+                          down: int | None = None) -> RetroDepth:
+    """
+    Builds the architecture a checkpoint's weights actually fit.
+
+    `down` changes the tail's output channel count, so a checkpoint trained at
+    one setting will not load into a model built at another - it fails with a
+    shape error if you are lucky and silently mismatches nothing if you are
+    not. The training script records both keys; the arguments here are only for
+    checkpoints predating that, and they lose to what the file says.
+    """
+    variant = state.get("variant", variant or "base")
+    down = state.get("down", down if down is not None else 2)
+    return build(variant, down=down)

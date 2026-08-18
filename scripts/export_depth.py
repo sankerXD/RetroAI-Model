@@ -11,20 +11,29 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import torch
 
-from retroai.depth import build
+from retroai.depth import build, build_from_checkpoint
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--variant", default="base", choices=["tiny", "base", "wide"])
     ap.add_argument("--checkpoint", default=None)
+    ap.add_argument("--down", type=int, default=2, choices=[1, 2])
     ap.add_argument("--out-dir", default="models")
     args = ap.parse_args()
 
-    model = build(args.variant)
     if args.checkpoint:
+        # The file decides the architecture, not the flags: exporting a d1
+        # checkpoint through a down=2 graph would write a .param describing a
+        # network that is not the one whose weights follow it, and the size
+        # check below is the only thing that would catch it.
         state = torch.load(args.checkpoint, map_location="cpu")
+        model = build_from_checkpoint(state, args.variant, args.down)
         model.load_state_dict(state.get("model", state))
+        print(f"checkpoint: variant {state.get('variant', args.variant)}, "
+              f"down {state.get('down', args.down)}")
+    else:
+        model = build(args.variant, down=args.down)
     model.eval()
     print(model.cost_report())
     print()

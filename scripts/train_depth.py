@@ -223,6 +223,14 @@ def main() -> int:
     ap.add_argument("--vflip", action="store_true",
                     help="also flip vertically (stops the net learning depth "
                          "from row index - see DepthPairs.__getitem__)")
+    ap.add_argument("--down", type=int, default=2, choices=[1, 2],
+                    help="how far below native the body runs. 2 is the shipped "
+                         "model and is NOT shift-equivariant: the strided head "
+                         "and the PixelShuffle tail together make the depth a "
+                         "function of which lattice the content landed on, "
+                         "which is the shimmer seen while walking (measured by "
+                         "scripts/probe_shift.py). 1 removes both at 4x the "
+                         "body arithmetic.")
     ap.add_argument("--device", default="auto", choices=["auto", "cuda", "mps", "cpu"])
     ap.add_argument("--allow-cpu", action="store_true",
                     help="train on CPU anyway (roughly 30x slower)")
@@ -290,7 +298,7 @@ def main() -> int:
                                        mask_dir=mask_dir),
                             batch_size=args.batch)
 
-    model = build(args.variant).to(device)
+    model = build(args.variant, down=args.down).to(device)
     print(model.cost_report())
     opt = torch.optim.Adam(model.parameters(), lr=args.lr)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
@@ -300,6 +308,11 @@ def main() -> int:
     # checkpoint path overwrites weights that took a proper run to produce and
     # that models/ being gitignored makes unrecoverable.
     suffix = "_smoke" if args.epochs < 20 else ""
+    # down goes in the NAME as well as inside the file. The weights are shaped
+    # differently at each setting, so a run at one must never land on the other
+    # one's checkpoint - and keeping both on disk is what lets probe_shift.py
+    # compare them.
+    suffix += "" if args.down == 2 else f"_d{args.down}"
     ckpt_path = os.path.join("models", f"retrodepth_{args.variant}{suffix}.pt")
     start_epoch = 0
     best = float("inf")
@@ -348,7 +361,8 @@ def main() -> int:
         if val_loss < best:
             best = val_loss
         torch.save({"model": model.state_dict(), "opt": opt.state_dict(),
-                    "epoch": epoch, "best": best, "variant": args.variant}, ckpt_path)
+                    "epoch": epoch, "best": best, "variant": args.variant,
+                    "down": args.down}, ckpt_path)
         if epoch % 10 == 0 or epoch == args.epochs - 1:
             save_samples(model, val_loader, device, epoch)
 

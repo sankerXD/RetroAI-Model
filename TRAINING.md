@@ -1,3 +1,15 @@
+# 训练深度网络
+
+**Mac 上直接能训**：`train_depth.py --device` 接受 `mps`，auto 也会自己选中它，只有纯 CPU 会被拒绝。M 系列上 200 轮约 55 分钟（`--down 1`，每轮 16~17s）。下面那套 CUDA 说明是给台式机的，不是必需的。
+
+当前出厂命令：
+
+```
+.venv/bin/python scripts/train_depth.py --console GBA --down 1 --vflip --vshift 24
+```
+
+**`--down 1` 不是可选项。** `down=2` 的半分辨率主体（stride-2 头 + PixelShuffle 尾）不是免费加速，它的代价是平移不变性：内容移 1 像素就换一个格子被分析、换一组权重被重建，于是滚动时光影来回摆。随机权重下 `down=2` 的奇数位移误差是偶数的 **4051 倍**，`down=1` 是精确的 0。验收用 `scripts/probe_shift.py`，不用上真机。要省算力就减 blocks，别动 down。
+
 # 在台式机上训练
 
 ## 1. 拷贝什么

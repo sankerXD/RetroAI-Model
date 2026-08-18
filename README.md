@@ -39,8 +39,18 @@ uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python -r requirements.txt
 
 .venv/bin/python scripts/train_espcn.py --scales 6      # no data required
-.venv/bin/python scripts/probe_bias.py                  # check the shipped depth net
+.venv/bin/python scripts/probe_bias.py                  # positional bias in the depth net
+.venv/bin/python scripts/probe_shift.py                 # does the shading hold still when the picture scrolls
+.venv/bin/python scripts/probe_smoothing.py             # how much temporal averaging is still warranted
 ```
+
+The three probes are the acceptance tests, and none of them needs the handheld.
+`probe_shift` is the one that matters most: a depth net that is not equivariant
+to integer translation makes the lighting swim while the player walks, and no
+amount of temporal filtering removes it — see AGENT.md 13.11 in the app repo.
+
+三个探针就是验收标准，都不需要真机。`probe_shift` 最关键：深度网络若对整像素平移
+不等变，玩家走动时光影就会游动，而且**任何时域滤波都压不掉**——见 App 仓库 AGENT.md 13.11。
 
 `models/` ships the exported ncnn pairs, ready to load.
 `models/` 里是导出好的 ncnn 文件，可直接加载。
