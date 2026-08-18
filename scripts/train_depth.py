@@ -55,13 +55,15 @@ class DepthPairs(Dataset):
     """Frames with their teacher depth, paired by filename."""
 
     def __init__(self, raw_dir: str, depth_dir: str, names: list[str], augment: bool,
-                 vflip: bool = False, mask_dir: str | None = None):
+                 vflip: bool = False, vshift: int = 0,
+                 mask_dir: str | None = None):
         self.raw_dir = raw_dir
         self.depth_dir = depth_dir
         self.mask_dir = mask_dir
         self.names = names
         self.augment = augment
         self.vflip = vflip
+        self.vshift = vshift
 
     def __len__(self) -> int:
         return len(self.names)
@@ -83,13 +85,15 @@ class DepthPairs(Dataset):
                 mask = np.asarray(Image.open(mp).convert("L"),
                                   dtype="float32") / 255.0
 
+        if mask is None:
+            mask = np.ones_like(depth)
+
         # Depth is flip-equivariant, so mirroring image and target together is
         # always valid.
         if self.augment and np.random.rand() < 0.5:
             rgb = rgb[:, ::-1].copy()
             depth = depth[:, ::-1].copy()
-            if mask is not None:
-                mask = mask[:, ::-1].copy()
+            mask = mask[:, ::-1].copy()
 
         # Vertical flip was deliberately left out here, on the reasoning that
         # "the relationship between height in frame and distance is exactly what
@@ -112,11 +116,29 @@ class DepthPairs(Dataset):
         if self.augment and self.vflip and np.random.rand() < 0.5:
             rgb = rgb[::-1].copy()
             depth = depth[::-1].copy()
-            if mask is not None:
-                mask = mask[::-1].copy()
+            mask = mask[::-1].copy()
 
-        if mask is None:
-            mask = np.ones_like(depth)
+        # Random vertical translation. The flip above only SYMMETRISES the
+        # positional prior - a network can still learn "near at both edges, far
+        # in the middle", and the retrained model does exactly that, returning a
+        # U on a featureless input. Sliding by a random amount leaves row index
+        # with no information at all, which is the actual goal.
+        #
+        # The strip that slides in carries no valid target, so it is dropped
+        # from the loss rather than being padded with a guess.
+        if self.augment and self.vshift:
+            k = int(np.random.randint(-self.vshift, self.vshift + 1))
+            if k != 0:
+                rgb = np.roll(rgb, k, axis=0)
+                depth = np.roll(depth, k, axis=0)
+                mask = np.roll(mask, k, axis=0)
+                if k > 0:
+                    rgb[:k] = rgb[k]
+                    mask[:k] = 0.0
+                else:
+                    rgb[k:] = rgb[k - 1]
+                    mask[k:] = 0.0
+
         return (torch.from_numpy(rgb).permute(2, 0, 1),
                 torch.from_numpy(depth)[None],
                 torch.from_numpy(mask)[None])
@@ -193,6 +215,11 @@ def main() -> int:
     ap.add_argument("--lr", type=float, default=2e-3)
     ap.add_argument("--grad-weight", type=float, default=2.0)
     ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--vshift", type=int, default=0, metavar="ROWS",
+                    help="randomly slide the frame up/down by up to this many "
+                         "rows. Stronger than --vflip: flipping only makes row "
+                         "index symmetric, sliding makes it uninformative. "
+                         "24 is a reasonable start on a 160-row frame.")
     ap.add_argument("--vflip", action="store_true",
                     help="also flip vertically (stops the net learning depth "
                          "from row index - see DepthPairs.__getitem__)")
@@ -256,7 +283,8 @@ def main() -> int:
         mask_dir = None
 
     train_loader = DataLoader(DepthPairs(raw_dir, depth_dir, train, augment=True,
-                                        vflip=args.vflip, mask_dir=mask_dir),
+                                        vflip=args.vflip, vshift=args.vshift,
+                                        mask_dir=mask_dir),
                               batch_size=args.batch, shuffle=True, drop_last=True)
     val_loader = DataLoader(DepthPairs(raw_dir, depth_dir, val, augment=False,
                                        mask_dir=mask_dir),

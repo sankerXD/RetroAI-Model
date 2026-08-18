@@ -87,6 +87,42 @@ def _band_strength(depth):
     return float(np.abs(np.diff(prof)).max())
 
 
+def shift_test(net, console: str = "GBA", k: int = 24, limit: int = 20):
+    """
+    Does the depth move with the PICTURE, or stay stuck to the SCREEN?
+
+    Slide a real frame down k rows and predict again. If the network is reading
+    content, the new depth is the old depth slid down by the same amount. If it
+    is reading row index, the depth barely moves at all.
+
+    This is the honest version of the flat-image probes: a network handed a
+    featureless input has nothing to read and can only emit its prior, so those
+    are a worst case rather than a representative one. Real frames have content.
+    """
+    import os
+    from PIL import Image
+
+    raw = os.path.join("data", "raw", console)
+    if not os.path.isdir(raw):
+        return None
+    names = sorted(os.listdir(raw))[::max(1, len(os.listdir(raw)) // limit)][:limit]
+
+    follows, sticks = [], []
+    for n in names:
+        a = np.asarray(Image.open(os.path.join(raw, n)).convert("RGB"),
+                       dtype="float32") / 255.0
+        b = np.roll(a, k, axis=0)
+        b[:k] = a[0]                       # pad with the top row, not wrapped content
+        with torch.no_grad():
+            d0 = net(torch.from_numpy(a).permute(2, 0, 1)[None])[0, 0].numpy()
+            d1 = net(torch.from_numpy(b).permute(2, 0, 1)[None])[0, 0].numpy()
+        moved = np.roll(d0, k, axis=0)
+        # compare below the padded strip only
+        follows.append(np.abs(d1[k:] - moved[k:]).mean())
+        sticks.append(np.abs(d1[k:] - d0[k:]).mean())
+    return float(np.mean(follows)), float(np.mean(sticks))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--variant", default="base", choices=["tiny", "base", "wide"])
@@ -128,6 +164,16 @@ def main() -> int:
         worst_band = max(worst_band, band)
         print(f"  {name:14s} | {top:.3f}  | {mid:.3f}  | {bot:.3f}  |  {ramp:+.3f} |"
               f"   {pp:.3f}   | {100 * band:5.2f}%")
+
+    st = shift_test(net)
+    if st:
+        follows, sticks = st
+        print(f"\n  slide a real frame down 24 rows and predict again:")
+        print(f"    error against the depth slid down too : {follows:.4f}  (low = reads content)")
+        print(f"    error against the depth left in place : {sticks:.4f}  (low = reads row index)")
+        verdict = ("reads CONTENT" if follows < sticks * 0.8 else
+                   "reads ROW INDEX" if sticks < follows * 0.8 else "mixed")
+        print(f"    -> {verdict}")
 
     print(f"\n  worst ramp on a geometry-free image: {worst:+.3f}")
     print(f"  worst BAND (brightness swing the shading would draw): {100 * worst_band:.2f}%")
