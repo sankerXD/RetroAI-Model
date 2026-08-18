@@ -1,236 +1,290 @@
 """
 The HD-2D pass: modernise the light, leave the pixels alone.
 
-Generative repainting was tried against this corpus first and measured out.
-An anime super-resolution teacher only changes anything where the artist drew
-a hard edge - sprite outlines, bitmap glyphs, texture - and that is exactly
-where its changes are damage: faces dissolve, text turns to nonsense. Masking
-those areas leaves it painting only the flat regions, where by definition there
-was nothing to paint. Measured against a plain nearest upscale it differs by
-15.4/255 inside the protected areas and 1.7/255 outside them. Permit it where
-it is safe and it does nothing; permit it where it does something and it
-destroys the art. There is no setting in between.
+This is a faithful CPU port of what actually ships, in
+Retro-AI-Scaler's `render/gl_renderer.cpp`. Same constants, same order, same
+arithmetic - so it can be read, plotted and measured without an Android device,
+and so a change can be tried here before it is written in GLSL. If the two ever
+disagree, the shader is the truth; keep them in step by hand.
+
+WHY LIGHT AND NOT DETAIL
+
+Generative repainting was tried against this corpus first and measured out. An
+anime super-resolution teacher only changes anything where the artist drew a
+hard edge - sprite outlines, bitmap glyphs, texture - and that is exactly where
+its changes are damage. Masking those areas leaves it painting only the flat
+regions, where by definition there was nothing to paint. There is no setting in
+between.
 
 HD-2D sidesteps that conflict entirely, because it is what HD-2D actually is:
-the sprites stay pixel art, and what gets modernised is the light and the depth
-around them. Nothing here replaces one of the artist's pixels - it only lights
-them differently, so none of it fights the pixel grid.
+the sprites stay pixel art, and what gets modernised is the light around them.
+Nothing here replaces one of the artist's pixels - it only lights them
+differently, so none of it fights the pixel grid.
 
-Everything is non-generative and maps onto a fragment shader, which also means
-none of the costs the network route carried: no inference latency, no temporal
-boiling, no model to ship.
+THE ORDER, AND WHY
+
+    depth (RetroDepth)  ->  per-row high-pass  ->  directional light + haze
+    picture             ->  tilt-shift         ->  * light  ->  + bloom
+
+Defocus is applied to the picture before the light, because the light is a
+slowly varying multiplier and the order barely changes the result, while
+sampling the source directly avoids a second pass. Bloom is gathered before the
+light and added after it: scattering happens in the lens, so the scene's own
+shading should not dim it.
+
+WHAT IS DELIBERATELY NOT HERE
+
+Colour grading and vignette, both of which appeared in the original sketch.
+Bloom and defocus simulate a lens and sit on top of any art direction; grading
+re-decides a palette these games already have, and it is the only effect on that
+list that fights the artist. A vignette only suits a sombre game.
+
+The depth-based interface test is not here either - "very near and locally
+flat", which sounds right and does not work. RetroDepth's output is dominated by
+a vertical near/far ramp, so a panel's depth reports roughly where on the screen
+it sits and nothing about what it is. Panels are found from their borders
+instead; see `panels.py`.
 """
 
 from __future__ import annotations
 
 import numpy as np
-from PIL import Image, ImageFilter
+
+# ---- constants, mirroring the shipped shader -------------------------------
+LIGHT_DIR = (-0.55, -0.80)   # upper left, the direction HD-2D is always lit from
+RELIEF = 6.0                 # directional light strength
+OCCLUSION = 0.70             # distance haze depth
+HAZE_CAP = 0.30              # ceiling on the haze
+HAZE_KNEE = 0.20             # width of the smooth approach to that ceiling
+SHADE_RADIUS = 4             # box radius of the depth read, ~ mip level 3
+GRAD_STEP = 6                # native pixels between the gradient's taps
+
+DOF_CENTRE = 0.56            # focus band centre, in normalised y
+DOF_BAND = 0.20              # half-height of the fully sharp band
+DOF_RADIUS = 6.0             # blur radius at full defocus, in native texels
+
+BLOOM_THRESHOLD = 0.72       # luma above which a pixel starts to bleed
+BLOOM_RADIUS = 10.0          # how far it bleeds, in native texels
+
+SHADE_STRENGTH = 0.75        # levels judged on the device
+DOF_STRENGTH = 0.50
+BLOOM_STRENGTH = 0.25
+
+_K = 0.70710678              # cos 45, for the diagonal taps
 
 
-def preserve_exposure(before: np.ndarray, after: np.ndarray) -> np.ndarray:
+def _box(a: np.ndarray, radius: int) -> np.ndarray:
+    """Edge-clamped separable box mean."""
+    if radius < 1:
+        return a
+    pad = np.pad(a, radius, mode="edge")
+    c = np.cumsum(pad, axis=0)
+    c = np.vstack([np.zeros((1, c.shape[1]), a.dtype), c])
+    out = (c[2 * radius + 1:] - c[:-(2 * radius + 1)]) / (2 * radius + 1)
+    c = np.cumsum(out, axis=1)
+    c = np.hstack([np.zeros((c.shape[0], 1), a.dtype), c])
+    return (c[:, 2 * radius + 1:] - c[:, :-(2 * radius + 1)]) / (2 * radius + 1)
+
+
+def _shift(a: np.ndarray, dy: int, dx: int) -> np.ndarray:
+    """Edge-clamped translation, matching the shader's clamped sampling."""
+    h, w = a.shape[:2]
+    ys = np.clip(np.arange(h) + dy, 0, h - 1)
+    xs = np.clip(np.arange(w) + dx, 0, w - 1)
+    return a[ys][:, xs]
+
+
+def soft_min(a: np.ndarray, b: float, k: float) -> np.ndarray:
     """
-    Keeps the overall brightness where it started.
+    Identical to min(a, b) away from the knee, continuous in SLOPE across it.
 
-    Shading should REDISTRIBUTE light, not remove it. Without this the terms
-    quietly compound - a lambert term centred below 1, occlusion, and the
-    vignette each take a bite - and the picture ends up looking like something
-    was laid over it in black. That is exactly what happened with a lambert
-    base of 0.5: flat regions, where the gradient is zero, were multiplied by a
-    half.
+    min() is not, and that alone is enough to draw a line. With a hard clamp,
+    58% of all pixels sat pinned at the cap: the haze was a flat constant across
+    the whole upper frame, carrying no depth at all, and then switched on where
+    the depth crossed it. Because the network's vertical bias puts that crossing
+    at the same height in every game, the result was one horizontal edge across
+    the bottom of every picture.
     """
-    a, b = before.mean(), after.mean()
-    if b < 1e-5:
-        return after
-    return np.clip(after * (a / b), 0, 1)
+    h = np.maximum(k - np.abs(a - b), 0.0) / k
+    return np.minimum(a, b) - h * h * k * 0.25
 
 
-def ui_overlay_mask(depth_norm: np.ndarray, near: float = 0.82,
-                    flatness: float = 0.02, softness: int = 3) -> np.ndarray:
+def row_profile(depth: np.ndarray, radius: int = SHADE_RADIUS) -> np.ndarray:
     """
-    1 over interface panels, which should be passed through unlit.
+    Each row's mean depth, smoothed along y. Subtracted before the gradient.
 
-    Detected from the depth map alone: a panel reads as very near AND
-    internally flat, and no real surface does both - anything genuinely close
-    to the camera has some relief across it. Blurred at the edges so the
-    boundary between lit and unlit does not become an outline of its own.
+    A HORIZONTAL BAND IS A FEATURE CONSTANT ACROSS X, so removing each row's own
+    mean removes the entire class exactly, while anything varying along the row
+    survives untouched.
+
+    The network needs this because its output carries a strong, content-
+    independent vertical structure - flat for the top two thirds, then climbing,
+    with kinks running four times the typical slope. A wide 2D average was tried
+    first and is the wrong tool: it removes a smooth global ramp, not the kinks,
+    and measured over the corpus it left the row-to-row brightness slope at
+    0.0090 against 0.0080 for doing nothing at all. The row profile takes it to
+    0.0031.
+
+    Cost: about 13% of the lighting variation, since real full-width horizontal
+    relief goes with it. RELIEF is raised to compensate. The "higher is farther"
+    cue is not lost - that is the haze's job, and it reads the absolute depth.
     """
-    grad = np.abs(np.gradient(depth_norm)[0]) + np.abs(np.gradient(depth_norm)[1])
-    flat = np.asarray(
-        Image.fromarray(((grad < flatness) * 255).astype("uint8")).filter(
-            ImageFilter.GaussianBlur(2)),
-        dtype="float32") / 255.0
-    m = ((depth_norm > near) * (flat > 0.6)).astype("float32")
-    m = np.asarray(
-        Image.fromarray((m * 255).astype("uint8")).filter(
-            ImageFilter.GaussianBlur(softness)),
-        dtype="float32") / 255.0
-    return m[..., None]
+    mean = depth.mean(axis=1)
+    if radius > 0:
+        pad = np.pad(mean, radius, mode="edge")
+        c = np.concatenate([[0.0], np.cumsum(pad)])
+        mean = (c[2 * radius + 1:] - c[:-(2 * radius + 1)]) / (2 * radius + 1)
+    return mean[:, None]
 
 
-def bloom(rgb: np.ndarray, threshold: float = 0.72, radius: int = 24,
-          strength: float = 0.55) -> np.ndarray:
+def shade(rgb: np.ndarray, depth: np.ndarray, overlay: np.ndarray | None = None,
+          strength: float = SHADE_STRENGTH) -> np.ndarray:
     """
-    Bright areas bleed into their surroundings.
+    Directional light plus distance haze, from the estimated depth.
 
-    Screen blend rather than addition, so highlights approach white instead of
-    clipping through it - the difference between "lit" and "blown out".
+    The gradient reads the high-passed depth so the network's built-in vertical
+    ramp cannot become a band; the haze reads the ABSOLUTE depth, because
+    distance is exactly what it wants to know.
+
+    Only these two terms survive from the first version. Ambient occlusion from
+    depth discontinuity was correct for real geometry and completely wrong here:
+    every glyph and every sprite outline IS a discontinuity in a depth map
+    estimated from a 2D composite, so it drew a dark rim around each of them. A
+    depth map from a flat picture describes what occludes what, not which way
+    surfaces face - it can carry broad relief and distance, and asking it for
+    cast shadows produces blotches.
     """
-    lum = rgb.mean(2, keepdims=True)
-    bright = np.clip((lum - threshold) / max(1e-5, 1.0 - threshold), 0, 1) * rgb
-    blurred = np.asarray(
-        Image.fromarray((bright * 255).astype("uint8")).filter(
-            ImageFilter.GaussianBlur(radius)
-        ),
-        dtype="float32",
-    ) / 255.0
-    return 1.0 - (1.0 - rgb) * (1.0 - blurred * strength)
+    wide = _box(depth, SHADE_RADIUS)
+    detail = wide - row_profile(depth)
+
+    gx = _shift(detail, 0, GRAD_STEP) - _shift(detail, 0, -GRAD_STEP)
+    gy = _shift(detail, GRAD_STEP, 0) - _shift(detail, -GRAD_STEP, 0)
+
+    # Centred on 1.0, never below. Lighting redistributes brightness rather than
+    # removing it - a base under one multiplies every flat region, which is most
+    # of the frame, and reads as a black sheet over the picture.
+    lambert = np.clip(1.0 + (gx * LIGHT_DIR[0] + gy * LIGHT_DIR[1]) * RELIEF,
+                      0.72, 1.35)
+    far = 1.0 - soft_min((1.0 - wide) * OCCLUSION, HAZE_CAP, HAZE_KNEE)
+
+    lit = (lambert * far)[..., None]
+    if overlay is not None:
+        lit = lit * (1.0 - overlay) + overlay
+    return rgb * (1.0 + strength * (lit - 1.0))
 
 
-def tilt_shift(rgb: np.ndarray, focus: float = 0.58, band: float = 0.26,
-               max_blur: int = 7) -> np.ndarray:
+def dof_amount(height: int) -> np.ndarray:
+    """How defocused each row is: sharp through a band, soft away from it."""
+    y = (np.arange(height) + 0.5) / height
+    d = np.maximum(np.abs(y - DOF_CENTRE) - DOF_BAND, 0.0)
+    t = np.clip(d / 0.5 / max(1.0 - DOF_BAND, 1e-3), 0.0, 1.0)
+    return (t * t * (3.0 - 2.0 * t))[:, None]
+
+
+def _two_ring(rgb: np.ndarray, radius: float, centre_weight: float,
+              inner_weight: float, inner_scale: float,
+              transform=None) -> np.ndarray:
     """
-    Sharp through a horizontal band, progressively soft away from it.
+    TWO rings, not one.
 
-    Built from a few fixed blur levels blended by weight rather than a true
-    per-pixel variable blur: far cheaper, and at these radii the seams are
-    invisible.
+    A single ring is a circle of samples, not a disc: past two or three texels
+    it stops being a blur and becomes eight ghost copies, and widening it barely
+    changes the picture at all - measured, four times the radius moved the
+    result 1.15% to 1.83%. An inner ring at half the radius, weighted up, fills
+    the disc in.
     """
-    h = rgb.shape[0]
-    y = np.linspace(0, 1, h)[:, None, None]
-    dist = np.clip((np.abs(y - focus) - band) / max(1e-5, 1.0 - band), 0, 1)
+    f = transform or (lambda x: x)
+    r = int(round(radius))
+    i = max(1, int(round(radius * inner_scale)))
+    ri = max(1, int(round(radius * inner_scale * _K)))
+    ro = max(1, int(round(radius * _K)))
 
-    src = Image.fromarray((rgb * 255).astype("uint8"))
-    levels = [np.asarray(src.filter(ImageFilter.GaussianBlur(r)), dtype="float32") / 255.0
-              for r in (0, max_blur // 2, max_blur)]
-
-    out = np.zeros_like(rgb)
-    # Weight each level by how close the pixel's blur amount is to it.
-    for i, level in enumerate(levels):
-        centre = i / (len(levels) - 1)
-        w = np.clip(1.0 - np.abs(dist - centre) * (len(levels) - 1), 0, 1)
-        out += level * w
-    total = np.zeros_like(dist)
-    for i in range(len(levels)):
-        centre = i / (len(levels) - 1)
-        total += np.clip(1.0 - np.abs(dist - centre) * (len(levels) - 1), 0, 1)
-    return out / np.maximum(total, 1e-5)
+    acc = f(rgb) * centre_weight
+    total = centre_weight
+    for dy, dx in ((0, i), (0, -i), (i, 0), (-i, 0),
+                   (ri, ri), (ri, -ri), (-ri, ri), (-ri, -ri)):
+        acc = acc + f(_shift(rgb, dy, dx)) * inner_weight
+        total += inner_weight
+    for dy, dx in ((0, r), (0, -r), (r, 0), (-r, 0),
+                   (ro, ro), (ro, -ro), (-ro, ro), (-ro, -ro)):
+        acc = acc + f(_shift(rgb, dy, dx))
+        total += 1.0
+    return acc / total
 
 
-def grade(rgb: np.ndarray, saturation: float = 1.18, contrast: float = 1.12,
-          split: float = 0.055) -> np.ndarray:
-    """Cool the shadows, warm the highlights, firm up the midtones."""
-    lum = rgb.mean(2, keepdims=True)
-    out = lum + (rgb - lum) * saturation
-    out = np.clip((out - 0.5) * contrast + 0.5, 0, 1)
-    # Split tone by luminance: the cheapest thing that reads as "graded".
-    warm = np.array([1.0, 0.94, 0.82], dtype="float32")
-    cool = np.array([0.82, 0.90, 1.0], dtype="float32")
-    t = np.clip(lum * 2.0 - 0.5, 0, 1)
-    return np.clip(out * (cool + (warm - cool) * t) ** split, 0, 1)
-
-
-def shading(rgb: np.ndarray, light=(-0.55, -0.8), relief: float = 0.9,
-            occlusion: float = 0.85) -> np.ndarray:
+def tilt_shift(rgb: np.ndarray, overlay: np.ndarray | None = None,
+               strength: float = DOF_STRENGTH) -> np.ndarray:
     """
-    Contact shadow and directional light, derived from the picture itself.
+    A sharp band across the middle, softening towards the top and the bottom.
 
-    This is the part the bloom-and-grading pass could not supply. Those sit ON
-    TOP of the image; light has to come OUT of its structure - which side of a
-    wall faces the sun, what is tucked under an eave, where one thing meets
-    another. That is why the first HD-2D attempt still read as a filter.
+    The single most recognisable HD-2D cue and, unlike everything else in this
+    pass, it needs no depth at all - in a scene viewed from above the top of the
+    frame really is farther away, so a fixed band stands in for a real depth of
+    field.
 
-    No geometry exists here, so luminance stands in for height: in this art
-    the lit tops of things are painted brighter than their shaded sides, which
-    makes a blurred luminance field a serviceable relief map. It is an
-    approximation and it is wrong in a specific way - a dark object on a pale
-    floor reads as a dip rather than a bump - so the blur is deliberately wide.
-    Broad relief survives that error; per-pixel relief would amplify it into
-    embossed noise across every sprite.
-
-    Occlusion is the half that carries most of the look. Real HD-2D darkens
-    every crevice and every join, and edge density is a direct measure of where
-    those are - detail clusters exactly where surfaces meet.
+    It destroys pixel sharpness away from the band on purpose. Everywhere else
+    in this project that would be a defect; here it is the effect.
     """
-    lum = rgb.mean(2)
-    src = Image.fromarray((lum * 255).astype("uint8"))
+    amount = dof_amount(rgb.shape[0])[..., None] * strength
+    if overlay is not None:
+        amount = amount * (1.0 - overlay)
 
-    height = np.asarray(src.filter(ImageFilter.GaussianBlur(7)), dtype="float32") / 255.0
-    gy, gx = np.gradient(height)
-    lx, ly = light
-    lambert = np.clip(1.0 + (gx * lx + gy * ly) * relief * 12.0, 0.45, 1.6)
-
-    # Where detail clusters, surfaces meet - and meetings are where light does
-    # not reach. Blurred wide so it reads as soft occlusion, not an outline.
-    detail = np.abs(np.gradient(lum)[0]) + np.abs(np.gradient(lum)[1])
-    ao_src = Image.fromarray((np.clip(detail * 6.0, 0, 1) * 255).astype("uint8"))
-    ao = np.asarray(ao_src.filter(ImageFilter.GaussianBlur(9)), dtype="float32") / 255.0
-    ao = 1.0 - np.clip(ao, 0, 1) * occlusion * 0.55
-
-    return preserve_exposure(rgb, np.clip(rgb * (lambert * ao)[..., None], 0, 1))
-
-
-def vignette(rgb: np.ndarray, strength: float = 0.22) -> np.ndarray:
-    h, w = rgb.shape[:2]
-    yy = (np.linspace(-1, 1, h)[:, None]) ** 2
-    xx = (np.linspace(-1, 1, w)[None, :]) ** 2
-    r = np.sqrt(yy + xx) / np.sqrt(2)
-    return rgb * (1.0 - strength * (r ** 2))[..., None]
+    # The radius depends only on the row, so each distinct one is computed once
+    # over the whole frame instead of once per row. The shader has no such
+    # concern - it evaluates per fragment - but here it is the difference
+    # between a second and three minutes.
+    per_row = dof_amount(rgb.shape[0])[:, 0] * strength * DOF_RADIUS
+    out = rgb.copy()
+    for r in sorted({int(round(v)) for v in per_row if v >= 0.5}):
+        rows = np.flatnonzero(np.round(per_row).astype(int) == r)
+        if rows.size == 0:
+            continue
+        soft = _two_ring(rgb, float(r), 3.0, 1.5, 0.5)
+        a = amount[rows]
+        out[rows] = rgb[rows] * (1.0 - a) + soft[rows] * a
+    return out
 
 
-def hd2d(src: Image.Image, scale: int = 4, shade: bool = True) -> Image.Image:
-    """Nearest upscale first: the artist's pixels are never resampled."""
-    base = np.asarray(
-        src.resize((src.width * scale, src.height * scale), Image.NEAREST),
-        dtype="float32",
-    ) / 255.0
-    # Shading FIRST, on the untouched pixels: it reads the picture's structure,
-    # and blurring or blooming beforehand would smear the very edges it needs.
-    out = shading(base) if shade else base
-    out = tilt_shift(out)
-    out = bloom(out)
-    out = grade(out)
-    out = vignette(out)
-    return Image.fromarray((np.clip(out, 0, 1) * 255 + 0.5).astype("uint8"))
-
-
-def depth_shading(rgb: np.ndarray, depth: np.ndarray, light=(-0.55, -0.8),
-                  relief: float = 1.0, occlusion: float = 0.9) -> np.ndarray:
+def bloom(rgb: np.ndarray, overlay: np.ndarray | None = None,
+          strength: float = BLOOM_STRENGTH) -> np.ndarray:
     """
-    The same lighting, but driven by an estimated depth map instead of by
-    luminance.
+    Highlight bleed, thresholded and accumulated in LINEAR light.
 
-    The luminance version has one specific failure: it cannot tell dark from
-    far. A dark object on a pale floor reads as a dip, so it gets lit as a hole.
-    Depth has no such confusion - it says what is in front of what, which is the
-    question the shading actually needs answered.
+    That is not a detail. Taking the excess over the threshold in sRGB and then
+    decoding the sum with pow(2.2) before adding it destroys the term: an
+    increment is not a colour, and a mean excess of 0.06 came out as 0.002 -
+    about forty-seven times too small, invisible at every strength.
 
-    Occlusion comes from depth DISCONTINUITY rather than from detail density.
-    A step in depth is a silhouette: one surface ending in front of another,
-    and the crease between them is where light stops reaching. That is a real
-    geometric statement, where detail density was only ever a correlate of one.
+    Gamma 2.0 rather than 2.2 while doing it. For a quantity about to be blurred
+    across sixty output pixels the difference does not survive being looked at.
     """
-    d = depth.astype("float32")
-    d = (d - d.min()) / max(1e-5, d.max() - d.min())
+    threshold = BLOOM_THRESHOLD ** 2
+    excess = _two_ring(rgb, BLOOM_RADIUS, 0.0, 1.0, 0.45,
+                       transform=lambda c: np.maximum(c * c - threshold, 0.0))
+    add = excess * strength
+    if overlay is not None:
+        add = add * (1.0 - overlay)
+    return np.sqrt(np.maximum(rgb * rgb + add, 0.0))
 
-    smooth = np.asarray(
-        Image.fromarray((d * 255).astype("uint8")).filter(ImageFilter.GaussianBlur(4)),
-        dtype="float32",
-    ) / 255.0
-    gy, gx = np.gradient(smooth)
-    lx, ly = light
-    lambert = np.clip(1.0 + (gx * lx + gy * ly) * relief * 20.0, 0.45, 1.6)
 
-    step = np.abs(np.gradient(d)[0]) + np.abs(np.gradient(d)[1])
-    ao_src = Image.fromarray((np.clip(step * 14.0, 0, 1) * 255).astype("uint8"))
-    ao = np.asarray(ao_src.filter(ImageFilter.GaussianBlur(7)), dtype="float32") / 255.0
-    ao = 1.0 - np.clip(ao, 0, 1) * occlusion * 0.6
+def hd2d(rgb: np.ndarray, depth: np.ndarray, overlay: np.ndarray | None = None,
+         shade_strength: float = SHADE_STRENGTH,
+         dof_strength: float = DOF_STRENGTH,
+         bloom_strength: float = BLOOM_STRENGTH) -> np.ndarray:
+    """
+    The whole pass, in the order the shader runs it.
 
-    # Dialogue boxes and HUD panels are not scene geometry and must not be lit.
-    # The depth map identifies them for free: an interface panel sits at the
-    # very front and is perfectly flat, a combination nothing in the scene
-    # produces. Lighting them is what made the text look embossed.
-    ui = ui_overlay_mask(d)
-    factor = (lambert * ao)[..., None]
-    factor = factor * (1.0 - ui) + ui
+    rgb     float32 HxWx3 in 0..1, at native resolution
+    depth   float32 HxW   in 0..1, RetroDepth's output for the same frame
+    overlay float32 HxW   in 0..1, 1 over interface panels (see panels.py)
 
-    return preserve_exposure(rgb, np.clip(rgb * factor, 0, 1))
+    Interface panels are exempt from all three effects. A blurred dialogue box
+    reads as broken, a glowing one as wrong - it is drawn on the glass, not lit
+    through it - and lighting one was the artefact this pass spent longest
+    getting rid of.
+    """
+    mask = None if overlay is None else overlay[..., None].astype("float32")
+    out = tilt_shift(rgb, mask, dof_strength)
+    glow = bloom(out, mask, bloom_strength) - out if bloom_strength > 0 else 0.0
+    out = shade(out, depth, mask, shade_strength)
+    return np.clip(out + glow, 0.0, 1.0)

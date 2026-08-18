@@ -1,38 +1,15 @@
 #!/usr/bin/env python3
 """
-HD-2D style pass: modernise the light, leave the pixels alone.
+Runs the whole HD-2D pass over a few frames and writes a comparison sheet.
 
     python scripts/preview_hd2d.py --console GBA --samples 3
 
-WHY THIS INSTEAD OF REPAINTING
-
-Generative repainting was measured against this corpus and does not work here.
-The teacher only changes anything where the artist drew a hard edge - sprite
-outlines, bitmap glyphs, texture - and that is precisely where its changes are
-damage rather than improvement. Masking those areas off leaves it painting only
-the flat regions, where by definition there was nothing to paint: measured, the
-teacher differs from a plain nearest upscale by 15.4/255 inside the protected
-areas and 1.7/255 outside them. Permit it where it is safe and it does nothing;
-permit it where it does something and it destroys faces and text. There is no
-setting in between.
-
-HD-2D sidesteps the whole conflict, because that is what HD-2D actually is: the
-sprites stay pixel art, and what gets modernised is the lighting and the depth
-cues around them. Every effect here is global and non-generative - not one of
-the artist's pixels is replaced, only lit differently.
-
-  bloom        bright areas bleed, the way they do on a real display
-  tilt-shift   a focus band with blur above and below, which is the single
-               most recognisable HD-2D cue and needs no depth estimation -
-               a fixed band is a good enough stand-in for a real depth buffer
-  grading      cool shadows, warm highlights, a gentle S-curve
-  vignette     draws the eye to the middle
-
-The focus band is why this reads as depth: the eye takes "sharp in the middle,
-soft at top and bottom" as a shallow depth of field, and in a side-on 2D game
-the top of the frame really is farther away.
+Four columns: the source frame, RetroDepth's estimate, the interface-panel mask,
+and the result. Looking at the middle two is the point - almost every mistake
+this pass has made was visible in the depth or the mask long before it was
+visible in the output, and section "先看输出" in implementation.md is there
+because twice it was not looked at.
 """
-
 from __future__ import annotations
 
 import argparse
@@ -42,52 +19,65 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import numpy as np
+import torch
 from PIL import Image
 
-
+from retroai.depth import build
 from retroai.hd2d import hd2d
+from retroai.panels import panels
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--console", default="GBA")
     ap.add_argument("--samples", type=int, default=3)
-    ap.add_argument("--files", nargs="*", default=None)
+    ap.add_argument("--variant", default="base")
+    ap.add_argument("--checkpoint", default=None)
+    ap.add_argument("--out", default=None)
+    ap.add_argument("--scale", type=int, default=2, help="output zoom, nearest")
     args = ap.parse_args()
 
     raw_dir = os.path.join("data", "raw", args.console)
     if not os.path.isdir(raw_dir):
-        print(f"no frames at {raw_dir}")
+        print(f"no frames at {raw_dir} - see the README on the corpus")
         return 1
 
-    files = sorted(f for f in os.listdir(raw_dir) if f.lower().endswith(".png"))
-    if args.files:
-        names = args.files
-    else:
-        import random
-        random.seed(3)
-        names = random.sample(files, min(args.samples, len(files)))
+    ckpt = args.checkpoint or os.path.join("models", f"retrodepth_{args.variant}.pt")
+    if not os.path.isfile(ckpt):
+        print(f"no checkpoint at {ckpt}")
+        return 1
+    net = build(args.variant)
+    state = torch.load(ckpt, map_location="cpu")
+    net.load_state_dict(state.get("model", state.get("state_dict", state)))
+    net.eval()
 
-    from PIL import ImageDraw
-    for name in names:
-        src = Image.open(os.path.join(raw_dir, name)).convert("RGB")
-        nearest = src.resize((src.width * 4, src.height * 4), Image.NEAREST)
-        no_shade = hd2d(src, shade=False)
-        shaded = hd2d(src, shade=True)
+    names = sorted(os.listdir(raw_dir))
+    step = max(1, len(names) // max(args.samples, 1))
+    rows = []
+    for name in names[::step][: args.samples]:
+        rgb = np.asarray(Image.open(os.path.join(raw_dir, name)).convert("RGB"),
+                         dtype="float32") / 255.0
+        with torch.no_grad():
+            depth = net(torch.from_numpy(rgb).permute(2, 0, 1)[None])[0, 0].numpy()
+        depth = np.clip(depth, 0, 1)
+        mask, _ = panels(rgb)
+        out = hd2d(rgb, depth, mask.astype("float32"))
+        grey = lambda a: np.repeat(a[..., None], 3, axis=2)
+        rows.append(np.concatenate([rgb, grey(depth), grey(mask.astype("float32")), out],
+                                   axis=1))
+        print(f"  {name}  panels {100 * mask.mean():.0f}%")
 
-        panels = [("nearest 4x", nearest),
-                  ("HD-2D no shading", no_shade),
-                  ("HD-2D + shading", shaded)]
-        sheet = Image.new("RGB", (nearest.width * 3, nearest.height + 22), (18, 18, 22))
-        draw = ImageDraw.Draw(sheet)
-        for i, (label, img) in enumerate(panels):
-            sheet.paste(img, (i * nearest.width, 22))
-            draw.text((i * nearest.width + 8, 5), label, fill=(235, 235, 240))
-        path = os.path.join("data", f"hd2d_{os.path.splitext(name)[0][-9:]}.png")
-        sheet.save(path)
-        print(f"  {path}")
+    sheet = np.clip(np.concatenate(rows, axis=0), 0, 1)
+    img = Image.fromarray((sheet * 255).astype("uint8"))
+    if args.scale > 1:
+        img = img.resize((img.width * args.scale, img.height * args.scale),
+                         Image.NEAREST)
+    dst = args.out or os.path.join("data", f"hd2d_{args.console}.png")
+    os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
+    img.save(dst)
+    print(f"\nsource | depth | panels | result  ->  {dst}")
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())

@@ -85,7 +85,8 @@ L1/L2 损失在数学上收敛到"所有可能答案的模糊平均"，这正是
 ```
 retroai/
   depth.py        RetroDepth —— 上机的那个模型（深度估计）
-  hd2d.py         HD-2D 的**离线**管线：泛光 / 移轴 / 调色 / 打光 / 暗角
+  hd2d.py         HD-2D 管线：逐行高通 / 方向光 / 距离压暗 / 移轴景深 / 泛光
+                  —— 上机那份 GLSL 的**忠实 CPU 移植**，同样的常数、同样的顺序
   panels.py       界面面板检测（按边框），用来把 UI 从监督里排除
   ncnn_export.py  ncnn 导出器（支持 Split / Eltwise）
 scripts/
@@ -96,7 +97,8 @@ scripts/
   filter_ui_frames.py 另一种做法：整帧丢弃（实测不如掩膜，保留作对照）
   probe_bias.py       验收：喂无几何图像，看网络是否按行号猜深度
   export_depth.py     导出 ncnn 并自检
-  preview_*.py / test_temporal.py    探索期的观察脚本
+  preview_hd2d.py     跑一遍完整管线：源图 / 深度 / 面板掩膜 / 结果
+  test_temporal.py    深度的时域稳定性
 data/
   raw/            原生分辨率帧，按机种分目录
   depth/          教师生成的深度目标
@@ -107,11 +109,13 @@ models/           ncnn 产物（随仓库分发）+ retrodepth_base.pt
 
 ## 这个仓库的边界
 
-**是**：两个模型（ESPCN 超分、RetroDepth 深度）的定义、训练、导出，以及得出这些结论的实验脚本。
+**是**：两个模型（ESPCN 超分、RetroDepth 深度）的定义、训练、导出，**HD-2D 管线的 CPU 实现**，以及得出这些结论的实验脚本。
 
 **重绘路线（RetroSR + Real-ESRGAN 蒸馏）的代码已删除**，只保留结论——它在像素画上是结构性失败，留着代码只会让人再走一遍。
 
-**不是**：一个能跑的程序。实时管线在 [Retro-AI-Scaler](../RA%20AI%20Render) 里——**上机的 HD-2D 是那边的 GLSL**（方向光、距离压暗、移轴景深、泛光都在合成着色器里），这里的 `retroai/hd2d.py` 是当初用来判断这条路值不值得做的**离线原型**，两者不是同一份代码。
+**不是**：一个能跑的程序。实时管线在 [Retro-AI-Scaler](../RA%20AI%20Render) 里，HD-2D 在那边是合成着色器的一部分。
+
+`retroai/hd2d.py` 是那份 GLSL 的**忠实 CPU 移植**——同样的常数、同样的顺序、同样的算术。它的用处是：不用安卓设备就能读、能画、能量，改动可以先在这里试再写成 GLSL。**两边不一致时以着色器为准，靠人工同步。**
 
 同理，`panels.py` 和 App 里的 `render/ui_panels.cpp` 是同一条规则的两个实现，**靠人工保持同步**。
 
