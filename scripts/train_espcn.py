@@ -42,7 +42,7 @@ SUPER = 12  # supersampling factor used to render ground truth scenes
 # largest integer multiple that fits 1920x1080 is 6x. Reconstructing below that
 # means the result gets upscaled again; above it, the detail is computed and
 # then discarded on the way down.
-SCALES = (2, 3, 4, 6)
+SCALES = (2, 3, 4, 5, 6)
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # Default output is this repo's models/. The app consumes the .param/.bin
@@ -125,16 +125,24 @@ def _draw_scene(size):
     return img
 
 
-def _area_down(img, factor):
-    target = (img.width // factor, img.height // factor)
-    return img.resize(target, Image.BOX)
+def _area_down(img, size):
+    """Area-average down to an explicit size.
+
+    Takes the target size rather than an integer divisor. The divisor form
+    quietly required SUPER to be a multiple of every scale - which 12 was, for
+    2, 3, 4 and 6, and stopped being the moment 5 was added: 12 // 5 is 2, so
+    the ground truth came out 192px wide where the network's output is 160, and
+    the dataset builder failed on the first sample. Sizing the target directly
+    removes the constraint instead of moving it.
+    """
+    return img.resize((size, size), Image.BOX)
 
 
 def _vector_pair(scale):
     """LR and HR are independent renderings of one scene - not a blur pair."""
     scene = _draw_scene(LR_PATCH * SUPER)
-    hr = _area_down(scene, SUPER // scale)  # supersampled -> HR
-    lr = _area_down(scene, SUPER)           # supersampled -> 1x
+    hr = _area_down(scene, LR_PATCH * scale)  # supersampled -> HR
+    lr = _area_down(scene, LR_PATCH)          # supersampled -> 1x
     return lr, hr
 
 
