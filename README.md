@@ -61,4 +61,8 @@ reducing `--variant`/blocks, never by raising `--down`.
 
 ## Licence
 
-MIT. The corpus and the game frames it came from are not covered.
+[GNU General Public License v3.0](LICENSE), same as the app that ships these
+models — [RetroAI-Scaler](https://github.com/sankerXD/RetroAI-Scaler). The
+weights in `models/` are covered by it too.
+
+The corpus and the game frames it came from are not.

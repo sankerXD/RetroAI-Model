@@ -190,4 +190,4 @@ ncnn 里**一个 blob 不能直接喂给两个层**。残差块的输入既要�
 
 ## 许可
 
-MIT。模型权重与代码同协议。
+[GNU General Public License v3.0](LICENSE)。模型权重与代码同协议。

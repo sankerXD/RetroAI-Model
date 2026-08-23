@@ -53,4 +53,8 @@ uv pip install --python .venv/bin/python -r requirements.txt
 
 ## 许可
 
-MIT。语料及其来源的游戏画面不在此列。
+[GNU General Public License v3.0](LICENSE)，和用这些模型的
+[RetroAI-Scaler](https://github.com/sankerXD/RetroAI-Scaler) 一致。
+`models/` 里的权重同样适用。
+
+语料及其来源的游戏画面不在此列。
