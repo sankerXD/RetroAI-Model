@@ -22,7 +22,7 @@ import numpy as np
 import torch
 from PIL import Image
 
-from retroai.depth import build
+from retroai.depth import build_from_checkpoint
 from retroai.hd2d import hd2d
 from retroai.panels import panels
 
@@ -46,12 +46,12 @@ def main() -> int:
     if not os.path.isfile(ckpt):
         print(f"no checkpoint at {ckpt}")
         return 1
-    net = build(args.variant)
     state = torch.load(ckpt, map_location="cpu")
+    net = build_from_checkpoint(state, args.variant)
     net.load_state_dict(state.get("model", state.get("state_dict", state)))
     net.eval()
 
-    names = sorted(os.listdir(raw_dir))
+    names = sorted(f for f in os.listdir(raw_dir) if f.lower().endswith(".png"))
     step = max(1, len(names) // max(args.samples, 1))
     rows = []
     for name in names[::step][: args.samples]:

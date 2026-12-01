@@ -123,6 +123,9 @@ class NcnnGraph:
         stride = conv.stride[0]
         if conv.stride[0] != conv.stride[1]:
             raise ValueError(f"{name}: only square strides are supported")
+        dilation = conv.dilation[0]
+        if conv.dilation[0] != conv.dilation[1]:
+            raise ValueError(f"{name}: only square dilations are supported")
 
         if output_name is None:
             top = self._new_blob(name)
@@ -131,7 +134,7 @@ class NcnnGraph:
             self.blobs.append(top)
         # 0=out 1=kernel 2=dilation 3=stride 4=pad 5=has_bias 6=weight_count
         params = (
-            f"0={out_ch} 1={k} 2=1 3={stride} 4={pad} 5=1 6={conv.weight.numel()}"
+            f"0={out_ch} 1={k} 2={dilation} 3={stride} 4={pad} 5=1 6={conv.weight.numel()}"
         )
         if activation == ACT_RELU:
             params += " 9=1"

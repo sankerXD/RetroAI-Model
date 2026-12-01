@@ -59,7 +59,7 @@ def main() -> int:
         return 1
     os.makedirs(out, exist_ok=True)
 
-    names = sorted(os.listdir(raw))
+    names = sorted(f for f in os.listdir(raw) if f.lower().endswith(".png"))
     covered = 0.0
     for i, n in enumerate(names, 1):
         rgb = np.asarray(Image.open(os.path.join(raw, n)).convert("RGB"),

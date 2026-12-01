@@ -61,8 +61,11 @@ reducing `--variant`/blocks, never by raising `--down`.
 
 ## Licence
 
-[GNU General Public License v3.0](LICENSE), same as the app that ships these
-models — [RetroAI-Scaler](https://github.com/sankerXD/RetroAI-Scaler). The
-weights in `models/` are covered by it too.
+Code and ESPCN models are licensed under [GNU General Public License v3.0](LICENSE),
+same as [RetroAI-Scaler](https://github.com/sankerXD/RetroAI-Scaler).
 
-The corpus and the game frames it came from are not.
+The shipped `retrodepth_base` weights (`models/retrodepth_base.param`, `.bin`,
+and `.pt`) are distilled from `Depth-Anything-V2-Large` and distributed under
+**CC-BY-NC-4.0** (non-commercial use only).
+
+The corpus and the game frames it came from are not distributed.

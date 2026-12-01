@@ -31,7 +31,8 @@ def main() -> int:
         model = build_from_checkpoint(state, args.variant, args.down)
         model.load_state_dict(state.get("model", state))
         print(f"checkpoint: variant {state.get('variant', args.variant)}, "
-              f"down {state.get('down', args.down)}")
+              f"down {state.get('down', args.down)}, "
+              f"dilations {model.dilations}")
     else:
         model = build(args.variant, down=args.down)
     model.eval()

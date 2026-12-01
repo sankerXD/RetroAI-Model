@@ -34,6 +34,7 @@ needs. Matching gradients at several scales targets what is actually consumed.
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 import os
 import sys
 import time
@@ -46,6 +47,7 @@ import torch.nn.functional as F
 from PIL import Image
 from torch.utils.data import DataLoader, Dataset
 
+from retroai import hd2d
 from retroai.depth import build
 
 OUT_DIR = os.path.join("data", "train_depth")
@@ -56,6 +58,7 @@ class DepthPairs(Dataset):
 
     def __init__(self, raw_dir: str, depth_dir: str, names: list[str], augment: bool,
                  vflip: bool = False, vshift: int = 0,
+                 color_jitter: bool = False,
                  mask_dir: str | None = None):
         self.raw_dir = raw_dir
         self.depth_dir = depth_dir
@@ -64,28 +67,32 @@ class DepthPairs(Dataset):
         self.augment = augment
         self.vflip = vflip
         self.vshift = vshift
+        self.color_jitter = color_jitter
+        self.cache: list[tuple[np.ndarray, np.ndarray, np.ndarray | None]] = []
+        for name in names:
+            rgb_u8 = np.asarray(Image.open(os.path.join(raw_dir, name)).convert("RGB"), dtype="uint8")
+            dep_u8 = np.asarray(Image.open(os.path.join(depth_dir, name)).convert("L"), dtype="uint8")
+            mask_u8 = None
+            if mask_dir:
+                mp = os.path.join(mask_dir, name)
+                if os.path.exists(mp):
+                    mask_u8 = np.asarray(Image.open(mp).convert("L"), dtype="uint8")
+            self.cache.append((rgb_u8, dep_u8, mask_u8))
 
     def __len__(self) -> int:
         return len(self.names)
 
     def __getitem__(self, i: int):
-        name = self.names[i]
-        rgb = np.asarray(Image.open(os.path.join(self.raw_dir, name)).convert("RGB"),
-                         dtype="float32") / 255.0
-        depth = np.asarray(Image.open(os.path.join(self.depth_dir, name)).convert("L"),
-                           dtype="float32") / 255.0
+        rgb_u8, dep_u8, mask_u8 = self.cache[i]
+        rgb = rgb_u8.astype("float32") / 255.0
+        depth = dep_u8.astype("float32") / 255.0
 
         # Interface panels are not geometry and the teacher's depth for them is
         # meaningless, so they are excluded from the loss rather than the frame
         # being thrown away - see scripts/prepare_uimask.py.
-        mask = None
-        if self.mask_dir:
-            mp = os.path.join(self.mask_dir, name)
-            if os.path.exists(mp):
-                mask = np.asarray(Image.open(mp).convert("L"),
-                                  dtype="float32") / 255.0
-
-        if mask is None:
+        if mask_u8 is not None:
+            mask = mask_u8.astype("float32") / 255.0
+        else:
             mask = np.ones_like(depth)
 
         # Depth is flip-equivariant, so mirroring image and target together is
@@ -139,6 +146,16 @@ class DepthPairs(Dataset):
                     rgb[k:] = rgb[k - 1]
                     mask[k:] = 0.0
 
+        # Mild photometric jitter on RGB only so the student learns geometry
+        # rather than memorising specific game palettes.
+        if self.augment and self.color_jitter:
+            contrast = float(np.random.uniform(0.88, 1.12))
+            brightness = float(np.random.uniform(-0.12, 0.12))
+            gains = np.random.uniform(0.92, 1.08, size=(1, 1, 3)).astype("float32")
+            mean_l = rgb.mean(axis=(0, 1), keepdims=True)
+            rgb = np.clip((rgb - mean_l) * contrast + mean_l + brightness, 0.0, 1.0)
+            rgb = np.clip(rgb * gains, 0.0, 1.0)
+
         return (torch.from_numpy(rgb).permute(2, 0, 1),
                 torch.from_numpy(depth)[None],
                 torch.from_numpy(mask)[None])
@@ -154,11 +171,67 @@ def _masked_mean(x: torch.Tensor, m: torch.Tensor | None) -> torch.Tensor:
     return (x * m).sum() / total
 
 
+def ssi_l1_loss(pred: torch.Tensor, target: torch.Tensor,
+                mask: torch.Tensor | None = None) -> torch.Tensor:
+    """Per-sample scale-and-shift invariant L1 over valid pixels."""
+    m = torch.ones_like(pred) if mask is None else mask
+    with torch.no_grad():
+        w = m.sum(dim=(-2, -1), keepdim=True).clamp(min=1.0)
+        mx = (pred * m).sum(dim=(-2, -1), keepdim=True) / w
+        my = (target * m).sum(dim=(-2, -1), keepdim=True) / w
+        dx = (pred - mx) * m
+        dy = (target - my) * m
+        var_x = (dx * dx).sum(dim=(-2, -1), keepdim=True)
+        cov_xy = (dx * dy).sum(dim=(-2, -1), keepdim=True)
+        a = torch.where(var_x > 1e-6, cov_xy / var_x.clamp(min=1e-6), torch.ones_like(var_x))
+        a = a.clamp(0.2, 5.0)
+        b = my - a * mx
+    return _masked_mean(((a * pred + b) - target).abs(), mask)
+
+
+def _shading_multiplier_torch(depth: torch.Tensor) -> torch.Tensor:
+    """Differentiable PyTorch equivalent of hd2d.shade() lighting multiplier."""
+    r = hd2d.SHADE_RADIUS
+    k = 2 * r + 1
+    wide = F.avg_pool2d(F.pad(depth, (r, r, r, r), mode="replicate"), k, stride=1)
+    s = hd2d.GRAD_STEP
+    wp = F.pad(wide, (s, s, s, s), mode="replicate")
+    gx = wp[..., s:-s, 2 * s:] - wp[..., s:-s, :-2 * s]
+    gy = wp[..., 2 * s:, s:-s] - wp[..., :-2 * s, s:-s]
+    lam = (1.0 + (gx * hd2d.LIGHT_DIR[0] + gy * hd2d.LIGHT_DIR[1]) * hd2d.RELIEF).clamp(0.72, 1.35)
+    h = (1.0 - wide) * hd2d.OCCLUSION
+    knee = hd2d.HAZE_KNEE
+    cap = hd2d.HAZE_CAP
+    t = (knee - (h - cap).abs()).clamp(min=0.0) / knee
+    far = 1.0 - (h.clamp(max=cap) - t * t * knee * 0.25)
+    return lam * far
+
+
+def shading_loss(pred: torch.Tensor, target: torch.Tensor,
+                 mask: torch.Tensor | None = None) -> torch.Tensor:
+    """L1 between HD-2D lighting multipliers produced by student and teacher."""
+    return _masked_mean((_shading_multiplier_torch(pred) - _shading_multiplier_torch(target)).abs(), mask)
+
+
+def flat_border_loss(model: torch.nn.Module, device: torch.device, h: int, w: int) -> torch.Tensor:
+    """Penalise non-flat depth outputs on geometry-free flat inputs (stops border-padding bias)."""
+    flat_color = torch.rand(1, 3, 1, 1, device=device).expand(1, 3, h, w)
+    bw_val = 0.0 if torch.rand(1).item() < 0.5 else 1.0
+    flat_bw = torch.full((1, 3, h, w), bw_val, device=device)
+    flat_grey = torch.rand(1, 1, 1, 1, device=device).expand(1, 3, h, w)
+    flat_rgb = torch.cat([flat_color, flat_bw, flat_grey], dim=0)
+    fp = model(flat_rgb)
+    mean_dev = (fp - fp.mean(dim=(-2, -1), keepdim=True)).abs().mean()
+    grad_dev = (fp[..., 1:, :] - fp[..., :-1, :]).abs().mean() + (fp[..., :, 1:] - fp[..., :, :-1]).abs().mean()
+    return mean_dev + 2.0 * grad_dev
+
+
 def gradient_loss(pred: torch.Tensor, target: torch.Tensor,
-                  mask: torch.Tensor | None = None, scales: int = 3) -> torch.Tensor:
+                  mask: torch.Tensor | None = None, scales: int = 4) -> torch.Tensor:
     """L1 between the two fields' gradients, at several scales."""
     total = pred.new_zeros(())
     a, b, m = pred, target, mask
+    used = 0
     for _ in range(scales):
         # A difference is only supervised when BOTH of its pixels are, so the
         # mask is combined with its own shift rather than sampled once.
@@ -170,6 +243,7 @@ def gradient_loss(pred: torch.Tensor, target: torch.Tensor,
             + _masked_mean((a[..., 1:, :] - a[..., :-1, :]
                             - (b[..., 1:, :] - b[..., :-1, :])).abs(), my)
         )
+        used += 1
         if a.shape[-1] < 16 or a.shape[-2] < 16:
             break
         a = F.avg_pool2d(a, 2)
@@ -178,7 +252,40 @@ def gradient_loss(pred: torch.Tensor, target: torch.Tensor,
             # Only pool down cells that are entirely valid - a half-masked cell
             # still carries the panel's edge, which is the thing being avoided.
             m = (F.avg_pool2d(m, 2) >= 1.0).float()
-    return total / scales
+    return total / max(used, 1)
+
+
+def split_burst_groups(names: list[str], val_frac: float = 0.10,
+                       gap_sec: float = 2.0, seed: int = 0) -> tuple[list[str], list[str]]:
+    """Split frames by burst groups so consecutive shots never leak across train/val."""
+    def parse_ts(name: str) -> datetime | None:
+        try:
+            stamp = name.rsplit("_", 1)[1].rsplit(".", 1)[0]
+            return datetime.strptime(stamp, "%Y%m%d-%H%M%S-%f")
+        except Exception:
+            return None
+
+    groups: list[list[str]] = []
+    prev_ts: datetime | None = None
+    for n in sorted(names):
+        ts = parse_ts(n)
+        if groups and ts is not None and prev_ts is not None and (ts - prev_ts).total_seconds() <= gap_sec:
+            groups[-1].append(n)
+        else:
+            groups.append([n])
+        prev_ts = ts
+
+    rng = np.random.RandomState(seed)
+    order = rng.permutation(len(groups))
+    target_val = max(16, int(round(len(names) * val_frac)))
+    val, train = [], []
+    for idx in order:
+        g = groups[idx]
+        if len(val) < target_val and (len(names) - len(val) - len(g)) >= 20:
+            val.extend(g)
+        else:
+            train.extend(g)
+    return sorted(train), sorted(val)
 
 
 def save_samples(model, loader, device, epoch: int, count: int = 3) -> None:
@@ -210,10 +317,17 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--console", default="GBA")
     ap.add_argument("--variant", default="base", choices=["tiny", "base", "wide"])
-    ap.add_argument("--epochs", type=int, default=200)
+    ap.add_argument("--epochs", type=int, default=250)
     ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--lr", type=float, default=2e-3)
     ap.add_argument("--grad-weight", type=float, default=2.0)
+    ap.add_argument("--ssi-weight", type=float, default=0.5)
+    ap.add_argument("--shade-weight", type=float, default=1.0)
+    ap.add_argument("--flat-weight", type=float, default=0.5)
+    ap.add_argument("--dilations", default=None,
+                    help="comma-separated per-block dilations, e.g. 1,2,3,4,2")
+    ap.add_argument("--no-color-jitter", action="store_true",
+                    help="disable mild photometric jitter during training")
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--vshift", type=int, default=0, metavar="ROWS",
                     help="randomly slide the frame up/down by up to this many "
@@ -251,13 +365,9 @@ def main() -> int:
         print(f"only {len(names)} paired frames - not enough to train on")
         return 1
 
-    # A fixed split, so "did it get better" compares like with like across runs.
-    rng = np.random.RandomState(0)
-    order = rng.permutation(len(names))
-    cut = max(8, int(len(names) * 0.05))
-    val = [names[i] for i in order[:cut]]
-    train = [names[i] for i in order[cut:]]
-    print(f"{len(train)} training frames, {len(val)} held out")
+    # Burst-grouped split so consecutive shots never leak between train and val.
+    train, val = split_burst_groups(names)
+    print(f"{len(train)} training frames, {len(val)} held out (burst-grouped)")
 
     if args.device == "auto":
         device = torch.device("cuda" if torch.cuda.is_available() else (
@@ -293,13 +403,16 @@ def main() -> int:
 
     train_loader = DataLoader(DepthPairs(raw_dir, depth_dir, train, augment=True,
                                         vflip=args.vflip, vshift=args.vshift,
+                                        color_jitter=not args.no_color_jitter,
                                         mask_dir=mask_dir),
                               batch_size=args.batch, shuffle=True, drop_last=True)
     val_loader = DataLoader(DepthPairs(raw_dir, depth_dir, val, augment=False,
                                        mask_dir=mask_dir),
                             batch_size=args.batch)
 
-    model = build(args.variant, down=args.down).to(device)
+    dilations = ([int(x) for x in args.dilations.split(",")]
+                 if args.dilations else None)
+    model = build(args.variant, down=args.down, dilations=dilations).to(device)
     print(model.cost_report())
     opt = torch.optim.Adam(model.parameters(), lr=args.lr)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
@@ -315,17 +428,29 @@ def main() -> int:
     # compare them.
     suffix += "" if args.down == 2 else f"_d{args.down}"
     ckpt_path = os.path.join("models", f"retrodepth_{args.variant}{suffix}.pt")
+    ckpt_last_path = os.path.join("models", f"retrodepth_{args.variant}{suffix}_last.pt")
     start_epoch = 0
     best = float("inf")
-    if args.resume and os.path.isfile(ckpt_path):
-        state = torch.load(ckpt_path, map_location=device)
+    resume_path = ckpt_last_path if os.path.isfile(ckpt_last_path) else ckpt_path
+    if args.resume and os.path.isfile(resume_path):
+        state = torch.load(resume_path, map_location=device)
         model.load_state_dict(state["model"])
         opt.load_state_dict(state["opt"])
         start_epoch = state["epoch"] + 1
         best = state.get("best", best)
         for _ in range(start_epoch):
             sched.step()
-        print(f"resumed from epoch {start_epoch} (best val {best:.4f})")
+        print(f"resumed from {resume_path} epoch {start_epoch} (best val {best:.4f})")
+
+    def compute_loss(pred: torch.Tensor, depth: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        loss = _masked_mean((pred - depth).abs(), mask)
+        if args.ssi_weight > 0:
+            loss = loss + args.ssi_weight * ssi_l1_loss(pred, depth, mask)
+        if args.grad_weight > 0:
+            loss = loss + args.grad_weight * gradient_loss(pred, depth, mask)
+        if args.shade_weight > 0:
+            loss = loss + args.shade_weight * shading_loss(pred, depth, mask)
+        return loss
 
     print(f"\n{'epoch':>6} {'train':>9} {'val':>9} {'lr':>9}   samples in {OUT_DIR}")
     for epoch in range(start_epoch, args.epochs):
@@ -335,10 +460,14 @@ def main() -> int:
         for rgb, depth, mask in train_loader:
             rgb, depth, mask = rgb.to(device), depth.to(device), mask.to(device)
             pred = model(rgb)
-            loss = (_masked_mean((pred - depth).abs(), mask)
-                    + args.grad_weight * gradient_loss(pred, depth, mask))
+            loss = compute_loss(pred, depth, mask)
+            if args.flat_weight > 0:
+                loss = loss + args.flat_weight * flat_border_loss(
+                    model, device, rgb.shape[-2], rgb.shape[-1]
+                )
             opt.zero_grad()
             loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
             running += loss.item()
         running /= max(1, len(train_loader))
@@ -349,21 +478,30 @@ def main() -> int:
             for rgb, depth, mask in val_loader:
                 rgb, depth, mask = rgb.to(device), depth.to(device), mask.to(device)
                 pred = model(rgb)
-                val_loss += (_masked_mean((pred - depth).abs(), mask)
-                             + args.grad_weight * gradient_loss(pred, depth, mask)).item()
+                val_loss += compute_loss(pred, depth, mask).item()
         val_loss /= max(1, len(val_loader))
         sched.step()
 
-        print(f"{epoch:6d} {running:9.4f} {val_loss:9.4f} "
-              f"{sched.get_last_lr()[0]:9.2e}   {time.time() - started:.0f}s")
-
-        # Saved every epoch, not only on improvement: an interrupted run should
-        # never lose more than one epoch of work.
-        if val_loss < best:
+        is_best = val_loss < best
+        if is_best:
             best = val_loss
-        torch.save({"model": model.state_dict(), "opt": opt.state_dict(),
-                    "epoch": epoch, "best": best, "variant": args.variant,
-                    "down": args.down}, ckpt_path)
+        payload = {
+            "model": model.state_dict(),
+            "opt": opt.state_dict(),
+            "epoch": epoch,
+            "best": best,
+            "variant": args.variant,
+            "down": args.down,
+            "dilations": list(model.dilations),
+        }
+        torch.save(payload, ckpt_last_path)
+        if is_best:
+            torch.save(payload, ckpt_path)
+
+        mark = " * best" if is_best else ""
+        print(f"{epoch:6d} {running:9.4f} {val_loss:9.4f} "
+              f"{sched.get_last_lr()[0]:9.2e}   {time.time() - started:.0f}s{mark}")
+
         if epoch % 10 == 0 or epoch == args.epochs - 1:
             save_samples(model, val_loader, device, epoch)
 

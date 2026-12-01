@@ -53,8 +53,10 @@ uv pip install --python .venv/bin/python -r requirements.txt
 
 ## 许可
 
-[GNU General Public License v3.0](LICENSE)，和用这些模型的
+代码与 ESPCN 模型采用 [GNU General Public License v3.0](LICENSE)，和用这些模型的
 [RetroAI-Scaler](https://github.com/sankerXD/RetroAI-Scaler) 一致。
-`models/` 里的权重同样适用。
+
+随仓库提供的 `retrodepth_base` 深度模型权重（`models/retrodepth_base.param`、`.bin`、`.pt`）
+由 `Depth-Anything-V2-Large` 蒸馏而来，遵循 **CC-BY-NC-4.0** 协议（仅限非商业用途）。
 
 语料及其来源的游戏画面不在此列。

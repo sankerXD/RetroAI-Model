@@ -170,7 +170,7 @@ def main() -> int:
           f"down {state.get('down', 2)}")
 
     raw = os.path.join("data", "raw", args.console)
-    names = sorted(os.listdir(raw))
+    names = sorted(f for f in os.listdir(raw) if f.lower().endswith(".png"))
     names = names[:: max(1, len(names) // args.frames)][: args.frames]
     print(f"{len(names)} frames, shifts 0..{args.max_shift}\n")
 

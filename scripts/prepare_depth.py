@@ -39,7 +39,12 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import numpy as np
 from PIL import Image
 
-MODEL = "depth-anything/Depth-Anything-V2-Small-hf"
+MODEL = "depth-anything/Depth-Anything-V2-Large-hf"
+MODEL_ALIASES = {
+    "small": "depth-anything/Depth-Anything-V2-Small-hf",
+    "base": "depth-anything/Depth-Anything-V2-Base-hf",
+    "large": "depth-anything/Depth-Anything-V2-Large-hf",
+}
 # The teacher sees the frame at this multiple of native; the target is saved at
 # native. 4x is what the resolution comparison was run against.
 TEACHER_SCALE = 4
@@ -48,10 +53,13 @@ TEACHER_SCALE = 4
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--console", default="GBA")
+    ap.add_argument("--model", default=MODEL,
+                    help="HuggingFace model ID or alias (small/base/large)")
     ap.add_argument("--device", default="auto", choices=["auto", "cuda", "mps", "cpu"])
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--redo", action="store_true")
     args = ap.parse_args()
+    model_id = MODEL_ALIASES.get(args.model.lower(), args.model)
 
     raw_dir = os.path.join("data", "raw", args.console)
     out_dir = os.path.join("data", "depth", args.console)
@@ -77,7 +85,8 @@ def main() -> int:
     if device == "cpu":
         print("WARNING the teacher on CPU is far slower than on a GPU")
 
-    estimator = pipeline("depth-estimation", model=MODEL, device=device)
+    print(f"model: {model_id}")
+    estimator = pipeline("depth-estimation", model=model_id, device=device)
     os.makedirs(out_dir, exist_ok=True)
 
     pending = [f for f in frames
@@ -98,7 +107,8 @@ def main() -> int:
         big = src.resize((src.width * TEACHER_SCALE, src.height * TEACHER_SCALE),
                          Image.NEAREST)
         depth = np.asarray(estimator(big)["depth"], dtype="float32")
-        depth = (depth - depth.min()) / max(1e-5, depth.max() - depth.min())
+        lo, hi = np.percentile(depth, [2.0, 98.0])
+        depth = np.clip((depth - lo) / max(1e-5, float(hi - lo)), 0.0, 1.0)
         Image.fromarray((depth * 255 + 0.5).astype("uint8")).resize(
             src.size, Image.BILINEAR
         ).save(os.path.join(out_dir, name), "PNG")

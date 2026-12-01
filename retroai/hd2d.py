@@ -48,14 +48,16 @@ instead; see `panels.py`.
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 # ---- constants, mirroring the shipped shader -------------------------------
-LIGHT_DIR = (-0.55, -0.80)   # upper left, the direction HD-2D is always lit from
-RELIEF = 6.0                 # directional light strength
-OCCLUSION = 0.55             # distance haze depth
-HAZE_CAP = 0.22              # ceiling on the haze
-HAZE_KNEE = 0.20             # width of the smooth approach to that ceiling
+LIGHT_DIR = (-0.55, -0.80)   # fallback reference direction
+RELIEF = 3.6                 # directional light strength
+OCCLUSION = 0.25             # distance haze depth
+HAZE_CAP = 0.10              # ceiling on the haze
+HAZE_KNEE = 0.14             # width of the smooth approach to that ceiling
 # Box radius of the depth read. This is now EXACTLY what the shader does, not
 # an approximation of it: applyShading() used to reach the blurred depth
 # through textureLod(..., 3.0), an 8x8 average anchored to the texture grid,
@@ -103,6 +105,30 @@ def _shift(a: np.ndarray, dy: int, dx: int) -> np.ndarray:
     return a[ys][:, xs]
 
 
+def _bilinear(a: np.ndarray, y: np.ndarray, x: np.ndarray) -> np.ndarray:
+    """Edge-clamped bilinear sampling at float coordinates (y, x)."""
+    h, w = a.shape[:2]
+    yc = np.clip(y, 0.0, float(h - 1))
+    xc = np.clip(x, 0.0, float(w - 1))
+    y0 = np.floor(yc).astype(int)
+    x0 = np.floor(xc).astype(int)
+    y1 = np.clip(y0 + 1, 0, h - 1)
+    x1 = np.clip(x0 + 1, 0, w - 1)
+    fy = yc - y0
+    fx = xc - x0
+    return (
+        a[y0, x0] * (1.0 - fy) * (1.0 - fx)
+        + a[y0, x1] * (1.0 - fy) * fx
+        + a[y1, x0] * fy * (1.0 - fx)
+        + a[y1, x1] * fy * fx
+    )
+
+
+def _smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
+    t = np.clip((x - edge0) / max(edge1 - edge0, 1e-6), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
 def soft_min(a: np.ndarray, b: float, k: float) -> np.ndarray:
     """
     Identical to min(a, b) away from the knee, continuous in SLOPE across it.
@@ -146,39 +172,111 @@ def row_profile(depth: np.ndarray, radius: int = SHADE_RADIUS) -> np.ndarray:
     return mean[:, None]
 
 
+def shading_field(rgb: np.ndarray, depth: np.ndarray,
+                  overlay: np.ndarray | None = None) -> np.ndarray:
+    """
+    Per-pixel dynamic lighting + cast-shadow + distance-haze multiplier.
+
+    Combines Shape-from-Shading global artist light, local radiance gradient
+    (so bright torches, windows, and sky act as real light sources), bilateral
+    depth-jump rejection (prevents white halos around silhouettes against sky),
+    and thickness-bounded 6-step heightfield cast shadows.
+    """
+    ov = np.zeros_like(depth, dtype="float32") if overlay is None else (
+        overlay[..., 0].astype("float32") if overlay.ndim == 3 else overlay.astype("float32")
+    )
+    wide = _box(depth.astype("float32"), SHADE_RADIUS)
+    detail = wide - row_profile(depth.astype("float32"))
+    gx_raw = _shift(detail, 0, GRAD_STEP) - _shift(detail, 0, -GRAD_STEP)
+    gy_raw = _shift(detail, GRAD_STEP, 0) - _shift(detail, -GRAD_STEP, 0)
+
+    # Global artist light (Shape-from-Shading + broad luminance gradient)
+    y_luma = (rgb @ np.array([0.299, 0.587, 0.114], dtype="float32")).astype("float32")
+    valid = 1.0 - ov
+    valid_mask = valid > 0.5
+    valid_mean = float(y_luma[valid_mask].mean()) if valid_mask.any() else float(y_luma.mean())
+    y_clean = np.where(valid_mask, y_luma, valid_mean).astype("float32")
+
+    y_wide = _box(y_clean, SHADE_RADIUS)
+    gy_x = _shift(y_wide, 0, GRAD_STEP) - _shift(y_wide, 0, -GRAD_STEP)
+    gy_y = _shift(y_wide, GRAD_STEP, 0) - _shift(y_wide, -GRAD_STEP, 0)
+    dy = y_clean - _box(y_clean, 6)
+    vx = float((valid * (dy * (-gx_raw) * 3.0 + gy_x * 0.25)).sum())
+    vy = float((valid * (dy * (-gy_raw) * 3.0 + gy_y * 0.25)).sum())
+    denom = float((valid * (np.abs(dy) * np.hypot(gx_raw, gy_raw) * 3.0
+                            + np.hypot(gy_x, gy_y) * 0.25)).sum()) + 1e-5
+    v_mag = math.hypot(vx, vy)
+    conf = min(1.0, (v_mag / denom) * 2.5)
+    v_ux = vx / max(v_mag, 1e-6)
+    v_uy = vy / max(v_mag, 1e-6)
+    lg_x = -0.25 + 1.0 * conf * v_ux
+    lg_y = min(-0.75 + 1.0 * conf * v_uy, -0.35)
+    lg_norm = max(math.hypot(lg_x, lg_y), 1e-6)
+    lg_x /= lg_norm
+    lg_y /= lg_norm
+
+    # Local radiance gradient E(x, y): only genuine bright emitters/sky pull light locally
+    e_src = np.maximum(y_clean - 0.55, 0.0) + 0.8 * np.maximum(y_clean - 0.78, 0.0)
+    e_field = _box(_box(e_src, 16), 16)
+    g_ex = _shift(e_field, 0, 4) - _shift(e_field, 0, -4)
+    g_ey = _shift(e_field, 4, 0) - _shift(e_field, -4, 0)
+
+    outdoor = float(_smoothstep(0.28, 0.48, np.array(valid_mean, dtype="float32")))
+    ly_max = 0.35 + (-0.20 - 0.35) * outdoor
+    lx_raw = lg_x * 0.70 + g_ex * 7.0
+    ly_raw = np.minimum(lg_y * 0.70 + g_ey * 7.0, ly_max)
+    mag = np.maximum(np.hypot(lx_raw, ly_raw), 0.35)
+    lx = lx_raw / mag
+    ly = ly_raw / mag
+
+    # Bilateral depth-jump rejection + sky guard for asymmetric balanced Lambert
+    d_ref = _box(depth.astype("float32"), 2)
+
+    def reject(d_n: np.ndarray, r_n: np.ndarray) -> np.ndarray:
+        w = 1.0 - _smoothstep(0.14, 0.30, np.abs(r_n - d_ref))
+        return detail + (d_n - detail) * w
+
+    gx = (reject(_shift(detail, 0, GRAD_STEP), _shift(d_ref, 0, GRAD_STEP))
+          - reject(_shift(detail, 0, -GRAD_STEP), _shift(d_ref, 0, -GRAD_STEP)))
+    gy = (reject(_shift(detail, GRAD_STEP, 0), _shift(d_ref, GRAD_STEP, 0))
+          - reject(_shift(detail, -GRAD_STEP, 0), _shift(d_ref, -GRAD_STEP, 0)))
+    sky_guard = _smoothstep(0.10, 0.24, d_ref)
+    ndotl = (-gx * lx + -gy * ly) * RELIEF
+    ndotl_bal = np.where(ndotl > 0.0, ndotl * 1.20, ndotl * 0.85)
+    lambert = 1.0 + (np.clip(1.0 + ndotl_bal, 0.86, 1.26) - 1.0) * sky_guard
+
+    # Detrended + thickness-bounded + sky-exempt 4-step cast shadow
+    d_s = _box(depth.astype("float32"), 3)
+    h_s = d_s - row_profile(depth.astype("float32"), 3)
+    sky_receiver = _smoothstep(0.14, 0.28, d_s)
+    h, w = depth.shape
+    yy, xx = np.mgrid[0:h, 0:w].astype("float32")
+    occ = np.zeros_like(d_s)
+    for s in (2.5, 5.5, 9.0, 13.0):
+        sy = yy + ly * s
+        sx = xx + lx * s
+        h_step = _bilinear(h_s, sy, sx)
+        d_step = _bilinear(d_s, sy, sx)
+        ov_step = _bilinear(ov, sy, sx)
+        raw_dh = (h_step - h_s) * (1.0 - ov_step)
+        abs_dh = (d_step - d_s) * (1.0 - ov_step)
+        near_hit = _smoothstep(0.0, 0.16, raw_dh - (0.032 + 0.0035 * s))
+        thickness_ok = 1.0 - _smoothstep(0.22, 0.38, abs_dh)
+        step_occ = near_hit * thickness_ok * sky_receiver * (1.0 - 0.55 * s / 13.0)
+        occ = np.maximum(occ, step_occ)
+
+    shadow = 1.0 - 0.18 * occ
+    far = 1.0 - soft_min((1.0 - wide) * OCCLUSION, HAZE_CAP, HAZE_KNEE)
+    return (lambert * shadow * far * 1.07).astype("float32")
+
+
 def shade(rgb: np.ndarray, depth: np.ndarray, overlay: np.ndarray | None = None,
           strength: float = SHADE_STRENGTH) -> np.ndarray:
-    """
-    Directional light plus distance haze, from the estimated depth.
-
-    The gradient reads the high-passed depth so the network's built-in vertical
-    ramp cannot become a band; the haze reads the ABSOLUTE depth, because
-    distance is exactly what it wants to know.
-
-    Only these two terms survive from the first version. Ambient occlusion from
-    depth discontinuity was correct for real geometry and completely wrong here:
-    every glyph and every sprite outline IS a discontinuity in a depth map
-    estimated from a 2D composite, so it drew a dark rim around each of them. A
-    depth map from a flat picture describes what occludes what, not which way
-    surfaces face - it can carry broad relief and distance, and asking it for
-    cast shadows produces blotches.
-    """
-    wide = _box(depth, SHADE_RADIUS)
-    detail = wide - row_profile(depth)
-
-    gx = _shift(detail, 0, GRAD_STEP) - _shift(detail, 0, -GRAD_STEP)
-    gy = _shift(detail, GRAD_STEP, 0) - _shift(detail, -GRAD_STEP, 0)
-
-    # Centred on 1.0, never below. Lighting redistributes brightness rather than
-    # removing it - a base under one multiplies every flat region, which is most
-    # of the frame, and reads as a black sheet over the picture.
-    lambert = np.clip(1.0 + (gx * LIGHT_DIR[0] + gy * LIGHT_DIR[1]) * RELIEF,
-                      0.72, 1.35)
-    far = 1.0 - soft_min((1.0 - wide) * OCCLUSION, HAZE_CAP, HAZE_KNEE)
-
-    lit = (lambert * far)[..., None]
+    """Apply dynamic directional lighting, soft cast shadows, and distance haze."""
+    lit = shading_field(rgb, depth, overlay)[..., None]
     if overlay is not None:
-        lit = lit * (1.0 - overlay) + overlay
+        ov = overlay if overlay.ndim == 3 else overlay[..., None]
+        lit = lit * (1.0 - ov) + ov
     return rgb * (1.0 + strength * (lit - 1.0))
 
 

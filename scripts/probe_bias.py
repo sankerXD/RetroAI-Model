@@ -105,7 +105,8 @@ def shift_test(net, console: str = "GBA", k: int = 24, limit: int = 20):
     raw = os.path.join("data", "raw", console)
     if not os.path.isdir(raw):
         return None
-    names = sorted(os.listdir(raw))[::max(1, len(os.listdir(raw)) // limit)][:limit]
+    all_pngs = sorted(f for f in os.listdir(raw) if f.lower().endswith(".png"))
+    names = all_pngs[::max(1, len(all_pngs) // limit)][:limit]
 
     follows, sticks = [], []
     for n in names:

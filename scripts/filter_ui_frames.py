@@ -88,7 +88,7 @@ def main() -> int:
         print(f"no frames at {raw}")
         return 1
 
-    names = sorted(os.listdir(raw))
+    names = sorted(f for f in os.listdir(raw) if f.lower().endswith(".png"))
     hits = []
     for i, n in enumerate(names, 1):
         rgb = np.asarray(Image.open(os.path.join(raw, n)).convert("RGB"),

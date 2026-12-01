@@ -205,7 +205,7 @@ def main() -> int:
           f"1 px scrolled per display frame\n")
 
     raw = os.path.join("data", "raw", args.console)
-    names = sorted(os.listdir(raw))
+    names = sorted(f for f in os.listdir(raw) if f.lower().endswith(".png"))
     names = names[:: max(1, len(names) // args.scenes)][: args.scenes]
 
     cases = {

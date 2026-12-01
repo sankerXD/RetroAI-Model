@@ -44,10 +44,11 @@ class ResidualBlock(nn.Module):
     range flexibility the task needs (EDSR dropped it for exactly this).
     """
 
-    def __init__(self, channels: int, leaky_slope: float = 0.1):
+    def __init__(self, channels: int, leaky_slope: float = 0.1, dilation: int = 1):
         super().__init__()
-        self.conv1 = nn.Conv2d(channels, channels, 3, padding=1)
-        self.conv2 = nn.Conv2d(channels, channels, 3, padding=1)
+        self.dilation = dilation
+        self.conv1 = nn.Conv2d(channels, channels, 3, padding=dilation, dilation=dilation)
+        self.conv2 = nn.Conv2d(channels, channels, 3, padding=1, dilation=1)
         self.act = nn.LeakyReLU(leaky_slope, inplace=True)
 
     def forward(self, x):
@@ -99,10 +100,19 @@ class RetroDepth(nn.Module):
     """
 
     def __init__(self, channels: int = 32, blocks: int = 4, down: int = 1,
-                 leaky_slope: float = 0.1):
+                 leaky_slope: float = 0.1,
+                 dilations: tuple[int, ...] | list[int] | None = None):
         super().__init__()
         if channels % 8 != 0:
             raise ValueError(f"channels must be a multiple of 8, got {channels}")
+        if dilations is None:
+            self.dilations = (1,) * blocks
+        else:
+            if len(dilations) != blocks:
+                raise ValueError(
+                    f"dilations length ({len(dilations)}) must match blocks ({blocks})"
+                )
+            self.dilations = tuple(int(d) for d in dilations)
 
         self.channels = channels
         self.blocks = blocks
@@ -114,7 +124,7 @@ class RetroDepth(nn.Module):
         # plain stride-1 convolution and the aliasing above does not arise.
         self.head = nn.Conv2d(3, channels, 3, stride=down, padding=1)
         self.body = nn.ModuleList(
-            [ResidualBlock(channels, leaky_slope) for _ in range(blocks)]
+            [ResidualBlock(channels, leaky_slope, dilation=d) for d in self.dilations]
         )
         self.body_join = nn.Conv2d(channels, channels, 3, padding=1)
         self.tail = nn.Conv2d(channels, down * down, 3, padding=1)
@@ -145,8 +155,9 @@ class RetroDepth(nn.Module):
         per_px = self.macs_per_input_pixel()
         total = per_px * width * height
         ms = total / throughput * 1000.0
+        dil = f", dilations {self.dilations}" if any(d > 1 for d in self.dilations) else ""
         return (
-            f"{self.channels}ch x {self.blocks} blocks, body at 1/{self.down}\n"
+            f"{self.channels}ch x {self.blocks} blocks, body at 1/{self.down}{dil}\n"
             f"  {per_px:,} MAC/input px\n"
             f"  {total / 1e9:.2f} GMAC for {width}x{height}\n"
             f"  ~{ms:.1f} ms  (~{1000.0 / ms:.0f} fps) at {throughput / 1e9:.0f} GMAC/s"
@@ -183,15 +194,19 @@ class RetroDepth(nn.Module):
         return g
 
 
-def build(variant: str, down: int = 1) -> RetroDepth:
+def build(variant: str, down: int = 1,
+          dilations: tuple[int, ...] | list[int] | None = None) -> RetroDepth:
     presets = {
-        "tiny": dict(channels=32, blocks=3),
-        "base": dict(channels=32, blocks=5),
-        "wide": dict(channels=48, blocks=5),
+        "tiny": dict(channels=32, blocks=3, dilations=(1, 2, 4)),
+        "base": dict(channels=32, blocks=5, dilations=(1, 2, 3, 4, 2)),
+        "wide": dict(channels=48, blocks=5, dilations=(1, 2, 3, 4, 2)),
     }
     if variant not in presets:
         raise ValueError(f"unknown variant '{variant}', pick from {list(presets)}")
-    return RetroDepth(down=down, **presets[variant])
+    cfg = dict(presets[variant])
+    if dilations is not None:
+        cfg["dilations"] = tuple(int(d) for d in dilations)
+    return RetroDepth(down=down, **cfg)
 
 
 def build_from_checkpoint(state, variant: str | None = None,
@@ -210,4 +225,10 @@ def build_from_checkpoint(state, variant: str | None = None,
     # trained before it was down=2 - so the LEGACY fallback is 2 even
     # though the current default is 1.
     down = state.get("down", down if down is not None else 2)
-    return build(variant, down=down)
+    blocks_for = {"tiny": 3, "base": 5, "wide": 5}
+    if "dilations" in state:
+        dilations = tuple(int(d) for d in state["dilations"])
+    else:
+        # Checkpoints predating `dilations` used plain dilation=1 everywhere.
+        dilations = (1,) * blocks_for[variant]
+    return build(variant, down=down, dilations=dilations)
